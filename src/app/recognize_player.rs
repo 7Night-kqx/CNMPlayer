@@ -5,10 +5,14 @@
 //! 暂停、快退/快进。流式"从指定位置开始播放"复用主播放器同款机制
 //! （Range 偏移 / 无损 seektable / `skip_duration` 兜底）。
 
+use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use rodio::Source;
 use tokio::sync::watch;
 
 use crate::app::api::ApiState;
@@ -38,6 +42,93 @@ pub struct RecognizePlayer {
     pending_target: Option<Duration>,
     last_seek_at: Option<Instant>,
     error: Option<String>,
+    /// 实际解码毫秒（跨线程原子），供 position() 读取；避免墙钟在流式缓冲
+    /// 停顿期间超前于真实音频。按解码采样累计，暂停/停顿时自然冻结。
+    position_clock: Arc<AtomicU64>,
+    /// 下次重启是否为"初始播放"：若是，则整首缓冲完成后再从命中位置精确
+    /// 跳转（消除 VBR 字节偏移导致的音频/歌词错位）；手动 seek 置 false。
+    full_buffer_next: bool,
+}
+
+/// 包装解码器：累计已解码采样数，把"解码到哪了"写入共享时钟。
+/// 位置 = 播放起点(seek_start) + 已解码时长，而非墙钟。
+struct PositionSource {
+    inner: Box<dyn Source<Item = f32> + Send>,
+    clock: Arc<AtomicU64>,
+    sample_rate: u32,
+    channels: u32,
+    frames: AtomicU64,
+    /// 播放起点（seek_start）毫秒；解码位置 = base + 已解码时长。
+    base_ms: AtomicU64,
+}
+
+impl PositionSource {
+    fn new(
+        inner: Box<dyn Source<Item = f32> + Send>,
+        clock: Arc<AtomicU64>,
+        seek_start: Duration,
+    ) -> Self {
+        let base_ms = seek_start.as_millis() as u64;
+        let sample_rate = inner.sample_rate().get();
+        let channels = inner.channels().get() as u32;
+        clock.store(base_ms, Ordering::Relaxed);
+        Self {
+            inner,
+            clock,
+            sample_rate,
+            channels,
+            frames: AtomicU64::new(0),
+            base_ms: AtomicU64::new(base_ms),
+        }
+    }
+}
+
+impl Source for PositionSource {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let r = self.inner.try_seek(pos);
+        if r.is_ok() {
+            let base_ms = pos.as_millis() as u64;
+            self.clock.store(base_ms, Ordering::Relaxed);
+            self.base_ms.store(base_ms, Ordering::Relaxed);
+            self.frames.store(0, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+impl Iterator for PositionSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let sample = self.inner.next()?;
+        let frames = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        // 每 1024 采样（约 23ms @48kHz）更新一次时钟，降低原子写开销。
+        if frames % 1024 == 0 {
+            let base = self.base_ms.load(Ordering::Relaxed);
+            // next() 每帧返回一个交织采样（单声道），真实时长需除以
+            // sample_rate × channels（立体声有 2 个采样/时间帧）。
+            let denom = (self.sample_rate as u64).saturating_mul(self.channels as u64).max(1);
+            let decoded = frames.saturating_mul(1000) / denom;
+            self.clock.store(base.saturating_add(decoded), Ordering::Relaxed);
+        }
+        Some(sample)
+    }
 }
 
 impl RecognizePlayer {
@@ -57,6 +148,8 @@ impl RecognizePlayer {
             pending_target: None,
             last_seek_at: None,
             error: None,
+            position_clock: Arc::new(AtomicU64::new(0)),
+            full_buffer_next: false,
         }
     }
 
@@ -65,7 +158,7 @@ impl RecognizePlayer {
     }
 
     pub fn position(&self) -> Duration {
-        self.player.position()
+        Duration::from_millis(self.position_clock.load(Ordering::Relaxed))
     }
 
     pub fn state(&self) -> AudioPlayerState {
@@ -85,6 +178,7 @@ impl RecognizePlayer {
     pub fn play(&mut self, outcome: &RecognitionOutcome) {
         self.track = Some(outcome.clone());
         self.error = None;
+        self.full_buffer_next = true;
         let total = self.total_duration();
         let start_ms = outcome.start_ms.clamp(0, total.as_millis() as i64);
         let start = Duration::from_millis(start_ms as u64).min(total);
@@ -95,12 +189,29 @@ impl RecognizePlayer {
         self.player.toggle_play_pause();
     }
 
+    /// 流式缓冲进度 `(downloaded, total)`（无缓冲数据时为 `None`），与主播放器同源。
+    pub fn buffer_progress(&mut self) -> Option<(u64, u64)> {
+        self.player.recv_progress()
+    }
+
+    /// 按比例跳转（0.0..=1.0），复用流式重启管线。
+    pub fn seek_to_ratio(&mut self, ratio: f32) {
+        let total = self.total_duration();
+        if total.is_zero() {
+            return;
+        }
+        let target = Duration::from_secs_f64((ratio as f64 * total.as_secs_f64()).clamp(0.0, total.as_secs_f64()));
+        self.full_buffer_next = false;
+        self.pending_target = Some(target);
+    }
+
     /// 相对当前位置快退/快进（秒，正数前进、负数后退）。
     pub fn seek_by(&mut self, delta_secs: i64) {
         let total = self.total_duration();
-        let current = self.player.position().as_secs() as i64;
+        let current = self.position().as_secs() as i64;
         let target = (current + delta_secs).max(0) as u64;
         let target = Duration::from_secs(target).min(total);
+        self.full_buffer_next = false;
         self.pending_target = Some(target);
     }
 
@@ -118,6 +229,15 @@ impl RecognizePlayer {
                     if !still_current {
                         return;
                     }
+                    // 包装解码器为解码计数时钟，position() 按实际解码位置读取，
+                    // 避免流式缓冲停顿期间墙钟超前导致进度/歌词与声音错位。
+                    let mut pkg = pkg;
+                    let wrapped = PositionSource::new(
+                        pkg.decoder,
+                        self.position_clock.clone(),
+                        pkg.seek_start,
+                    );
+                    pkg.decoder = Box::new(wrapped);
                     if let Err(err) = self.player.attach_streaming_decoder(pkg) {
                         self.error = Some(err.to_string());
                     }
@@ -150,6 +270,9 @@ impl RecognizePlayer {
         let Some(track) = self.track.clone() else {
             return;
         };
+        // 消费初始播放标记：整首缓冲后再从命中位置精确跳转。
+        let full_buffer = self.full_buffer_next;
+        self.full_buffer_next = false;
         let total = self.total_duration();
         if total.is_zero() {
             return;
@@ -174,12 +297,18 @@ impl RecognizePlayer {
                 let fingerprint = cache_fingerprint_for_url(&result.url);
                 // 无损格式无法从文件中间解码，需整包下载后经解码器 seek table 跳跃。
                 let lossless = matches!(result.format_type.as_str(), "flac" | "ape" | "wav");
-                let start_offset = if !lossless && result.size > 0 {
-                    (result.size as f64 * ratio as f64).round() as u64
+                // 初始播放：整首下载（offset=0）后从命中位置精确跳转，规避
+                // mp3 VBR 字节偏移错位；手动 seek 维持原字节偏移快速定位。
+                let (start_offset, force_decoder_skip) = if full_buffer {
+                    (0u64, Some(target))
+                } else if !lossless && result.size > 0 {
+                    (
+                        (result.size as f64 * ratio as f64).round() as u64,
+                        None,
+                    )
                 } else {
-                    0
+                    (0u64, lossless.then_some(target))
                 };
-                let force_decoder_skip = lossless.then_some(target);
 
                 let (stream_http, stream_url) =
                     build_stream_client(&api, proxy_enabled, &proxy_address, &result.url);
@@ -198,6 +327,15 @@ impl RecognizePlayer {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+
+                // 初始播放：等整首下载完成再解码，保证解码位置精确等于 start_ms。
+                if full_buffer {
+                    download
+                        .wait_for_completion()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+
                 let reader = download.reader().map_err(|e| e.to_string())?;
 
                 AudioPlayer::build_streaming_restart(

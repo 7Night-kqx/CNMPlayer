@@ -215,6 +215,21 @@ impl StreamingDownload {
     pub fn state(&self) -> &Arc<StreamingState> {
         &self.state
     }
+
+    /// 等待整首下载完成（成功 `done==1` 或失败 `done==2`）。下载器自身带
+    /// 请求/无数据超时，保证 `done` 终会置位，故此等待不会无限挂起。
+    pub async fn wait_for_completion(&self) -> Result<()> {
+        loop {
+            if self.state.done.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            self.state.notify.notified().await;
+        }
+        if self.state.done.load(Ordering::SeqCst) == 2 {
+            bail!("download failed before completion");
+        }
+        Ok(())
+    }
 }
 
 impl StreamingReader {

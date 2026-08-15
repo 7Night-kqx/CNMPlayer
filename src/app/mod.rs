@@ -322,6 +322,12 @@ pub struct RecognitionOutcome {
     pub start_ms: i64,
 }
 
+/// 识别弹窗一次性抓取结果（歌词 + 封面 URL）。
+struct RecognizeFetchResult {
+    lyrics: Result<Vec<LyricLine>, String>,
+    cover_url: Option<String>,
+}
+
 /// 听歌识曲 UI 状态。
 #[derive(Debug, Clone, Default)]
 pub struct RecognitionState {
@@ -3965,6 +3971,11 @@ pub liked_song_ids: HashSet<String>,
     recognition_rx: Option<Receiver<Result<RecognitionOutcome, String>>>,
     /// 识别结果弹窗的独立播放器（懒创建，随识别成功建立、关闭弹窗销毁）。
     pub recognize_player: Option<RecognizePlayer>,
+    /// 识别结果弹窗歌词（随识别曲目异步抓取）。
+    pub recognize_lyrics: Vec<LyricLine>,
+    pub recognize_lyrics_loading: bool,
+    recognize_lyrics_rx: Option<mpsc::Receiver<RecognizeFetchResult>>,
+    pub recognize_cover: CoverFetchState,
     pub playlist_detail_fetch_rx: Option<Receiver<PlaylistTrackFetchResult>>,
     pub playlist_detail_fetch_loading: bool,
     pub playlist_detail_fetch_playlist_id: Option<String>,
@@ -4026,6 +4037,9 @@ pub liked_song_ids: HashSet<String>,
     last_content_click: Option<(Instant, Page, usize)>,
     drag_progress_ratio: Option<f32>,
     drag_last_seek_at: Option<Instant>,
+    recognize_drag_progress_ratio: Option<f32>,
+    recognize_drag_last_seek_at: Option<Instant>,
+    pub(crate) recognize_progress_hit: Option<HitRect>,
     pending_streaming_seek: Option<f32>,
     last_streaming_seek_at: Option<Instant>,
     streaming_seek_rx: Option<mpsc::Receiver<Result<StreamingRestartPackage, String>>>,
@@ -4281,6 +4295,10 @@ cloud_song_ids: HashSet::new(),
             #[cfg(feature = "recognize")]
             recognition_rx: None,
             recognize_player: None,
+            recognize_lyrics: Vec::new(),
+            recognize_lyrics_loading: false,
+            recognize_lyrics_rx: None,
+            recognize_cover: CoverFetchState::default(),
             playlist_detail_fetch_rx: None,
             playlist_detail_fetch_loading: false,
             playlist_detail_fetch_playlist_id: None,
@@ -4342,6 +4360,9 @@ cloud_song_ids: HashSet::new(),
             last_content_click: None,
             drag_progress_ratio: None,
             drag_last_seek_at: None,
+            recognize_drag_progress_ratio: None,
+            recognize_drag_last_seek_at: None,
+            recognize_progress_hit: None,
             pending_streaming_seek: None,
             last_streaming_seek_at: None,
             streaming_seek_rx: None,
@@ -4542,6 +4563,7 @@ cover_cache_dir,
         if let Some(rp) = self.recognize_player.as_mut() {
             rp.tick().await;
         }
+        self.tick_recognize_lyrics();
         self.tick_local_track_match();
         self.tick_track_comments().await;
         self.tick_track_detail_info();
@@ -4613,6 +4635,15 @@ cover_cache_dir,
         }
 
         if self.local_match_loading {
+            return true;
+        }
+
+        // 识别弹窗独立播放器播放时保持连续重绘（主播放器可能空闲）。
+        if self
+            .recognize_player
+            .as_ref()
+            .map_or(false, |rp| rp.state() == crate::app::player::AudioPlayerState::Playing)
+        {
             return true;
         }
 
@@ -4866,12 +4897,23 @@ cover_cache_dir,
 
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                if self.recognition.active() {
+                    return;
+                }
                 self.handle_content_scroll(col, row, false).await;
             }
             MouseEventKind::ScrollDown => {
+                if self.recognition.active() {
+                    return;
+                }
                 self.handle_content_scroll(col, row, true).await;
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // 识别弹窗模态：优先处理弹窗内的进度条，其余事件不落到下层。
+                if self.recognition.active() {
+                    self.handle_recognize_click(col, row);
+                    return;
+                }
                 // Fullscreen playback mouse handling
                 if self.page == Page::FullscreenPlayback {
                     if self.handle_fullscreen_click(col, row).await {
@@ -4941,13 +4983,22 @@ cover_cache_dir,
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.page == Page::FullscreenPlayback {
+                if self.recognition.active() {
+                    self.handle_recognize_drag(col, row);
+                } else if self.page == Page::FullscreenPlayback {
                     self.handle_fullscreen_drag(col, row);
                 } else {
                     self.handle_progress_drag(col, row);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.recognition.active() {
+                    if let Some(ratio) = self.recognize_drag_progress_ratio.take() {
+                        self.seek_recognize_to_ratio(ratio);
+                    }
+                    self.recognize_drag_last_seek_at = None;
+                    return;
+                }
                 if self.page == Page::FullscreenPlayback {
                     if let Some(ratio) = self.drag_progress_ratio.take() {
                         self.seek_to_ratio(ratio);
@@ -5066,6 +5117,52 @@ cover_cache_dir,
         if should_seek {
             self.seek_to_ratio(ratio);
             self.drag_last_seek_at = Some(now);
+        }
+    }
+
+    fn seek_recognize_to_ratio(&mut self, ratio: f32) {
+        if let Some(rp) = self.recognize_player.as_mut() {
+            rp.seek_to_ratio(ratio);
+        }
+    }
+
+    fn recognize_hit_ratio(&self, col: u16, rect: HitRect) -> f32 {
+        let relative_x = col.saturating_sub(rect.x) as f32;
+        if rect.width <= 1 {
+            0.0
+        } else {
+            (relative_x / (rect.width - 1) as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    fn handle_recognize_click(&mut self, col: u16, row: u16) {
+        let Some(rect) = self.recognize_progress_hit else {
+            return;
+        };
+        if !rect.contains(col, row) {
+            return;
+        }
+        self.seek_recognize_to_ratio(self.recognize_hit_ratio(col, rect));
+    }
+
+    fn handle_recognize_drag(&mut self, col: u16, row: u16) {
+        let Some(rect) = self.recognize_progress_hit else {
+            return;
+        };
+        if !rect.contains(col, row) {
+            return;
+        }
+        let ratio = self.recognize_hit_ratio(col, rect);
+        self.recognize_drag_progress_ratio = Some(ratio);
+        let now = Instant::now();
+        let throttle = Duration::from_millis(40);
+        let should_seek = self
+            .recognize_drag_last_seek_at
+            .map(|last| now.saturating_duration_since(last) >= throttle)
+            .unwrap_or(true);
+        if should_seek {
+            self.seek_recognize_to_ratio(ratio);
+            self.recognize_drag_last_seek_at = Some(now);
         }
     }
 
@@ -5203,6 +5300,10 @@ cover_cache_dir,
 
     pub fn drag_progress_ratio(&self) -> Option<f32> {
         self.drag_progress_ratio
+    }
+
+    pub fn recognize_drag_progress_ratio(&self) -> Option<f32> {
+        self.recognize_drag_progress_ratio
     }
 
     pub fn playback_position(&self) -> Duration {
@@ -15092,6 +15193,13 @@ self.audio_player.stop();
                         self.recognition_rx = None;
                         match out {
                             Ok(res) => {
+                                eprintln!(
+                                    "[RECOGNIZE-DEBUG] matched song_id={} name={} artist={} in_cloud={}",
+                                    res.song_id,
+                                    res.song_name,
+                                    res.artist,
+                                    self.cloud_song_ids.contains(&res.song_id)
+                                );
                                 self.recognition.phase = RecognitionPhase::Result;
                                 self.recognition.result = Some(res.clone());
                                 // 识别成功即用独立播放器自动播放，从命中位置继续。
@@ -15105,6 +15213,7 @@ self.audio_player.stop();
                                     .as_mut()
                                     .expect("recognize player just created")
                                     .play(&res);
+                                self.start_recognize_lyrics_fetch(res.song_id.clone());
                             }
                             Err(e) => {
                                 self.recognition.phase = RecognitionPhase::Error;
@@ -15123,6 +15232,99 @@ self.audio_player.stop();
         }
     }
 
+    /// 为识别结果曲目异步抓取歌词（一次/曲），经 mpsc 回传。
+    fn start_recognize_lyrics_fetch(&mut self, song_id: String) {
+        #[cfg(feature = "recognize")]
+        {
+            self.recognize_lyrics = Vec::new();
+            self.recognize_lyrics_loading = true;
+            self.recognize_lyrics_rx = None;
+            self.recognize_cover = CoverFetchState::default();
+            let in_cloud = self.cloud_song_ids.contains(&song_id);
+            eprintln!(
+                "[RECOGNIZE-DEBUG] lyrics_fetch song_id={song_id} in_cloud={in_cloud} cloud_len={}",
+                self.cloud_song_ids.len()
+            );
+            let mut api = self.api.clone();
+            let (tx, rx) = mpsc::channel::<RecognizeFetchResult>();
+            self.recognize_lyrics_rx = Some(rx);
+            tokio::spawn(async move {
+                let sid = song_id.clone();
+                let lyrics = async {
+                    let resp = api.lyric(&sid).await.map_err(|e| e.to_string())?;
+                    let lrc = resp.body.pointer("/lrc/lyric").and_then(|v| v.as_str());
+                    eprintln!(
+                        "[RECOGNIZE-DEBUG] /lyric sid={sid} has_lrc={} lrc_head={:?}",
+                        lrc.is_some(),
+                        lrc.map(|s| s.chars().take(60).collect::<String>())
+                    );
+                    let Some(raw) = lrc else {
+                        return Err("无歌词".to_string());
+                    };
+                    let parsed = parse_lrc(raw).or_else(|| parse_plain_lyrics(raw));
+                    let trans = resp
+                        .body
+                        .pointer("/tlyric/lyric")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty());
+                    let roma = resp
+                        .body
+                        .pointer("/romalrc/lyric")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty());
+                    parsed
+                        .map(|lines| merge_lyric_subtitles(lines, trans.as_deref(), roma.as_deref()))
+                        .ok_or_else(|| "无歌词".to_string())
+                }
+                .await;
+                let cover_url = async {
+                    let detail = api.song_detail(&sid).await.ok()?;
+                    detail
+                        .body
+                        .pointer("/songs/0/al/picUrl")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            detail
+                                .body
+                                .pointer("/songs/0/album/picUrl")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                }
+                .await;
+                let _ = tx.send(RecognizeFetchResult { lyrics, cover_url });
+            });
+        }
+    }
+
+    /// 排空识别弹窗歌词抓取结果。
+    fn tick_recognize_lyrics(&mut self) {
+        let Some(rx) = self.recognize_lyrics_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                match result.lyrics {
+                    Ok(lines) => self.recognize_lyrics = lines,
+                    Err(_) => {}
+                }
+                self.recognize_lyrics_loading = false;
+                if let Some(url) = result.cover_url {
+                    if self.recognize_cover.url.as_deref() != Some(url.as_str()) {
+                        self.recognize_cover.load(self.api.clone(), url);
+                    }
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.recognize_lyrics_loading = false;
+            }
+            Err(TryRecvError::Empty) => self.recognize_lyrics_rx = Some(rx),
+        }
+    }
+
     fn start_song_recognition(&mut self) {
         #[cfg(feature = "recognize")]
         {
@@ -15132,6 +15334,13 @@ self.audio_player.stop();
             }
             // 新识别会话开始：丢弃上一轮弹窗播放器。
             self.recognize_player = None;
+            self.recognize_drag_progress_ratio = None;
+            self.recognize_drag_last_seek_at = None;
+            self.recognize_progress_hit = None;
+            self.recognize_lyrics = Vec::new();
+            self.recognize_lyrics_loading = false;
+            self.recognize_lyrics_rx = None;
+            self.recognize_cover = CoverFetchState::default();
             let Some(sink) = crate::audio::recognize::detect_active_sink() else {
                 self.recognition.phase = RecognitionPhase::Error;
                 self.recognition.error = Some(
@@ -15201,8 +15410,21 @@ self.audio_player.stop();
                         rp.seek_by(recognize_player::RECOGNIZE_SEEK_STEP);
                     }
                 }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    if let Some(res) = &self.recognition.result {
+                        let song_id = res.song_id.clone();
+                        self.toggle_like_song_id(song_id).await;
+                    }
+                }
                 KeyCode::Esc => {
                     self.recognize_player = None;
+                    self.recognize_drag_progress_ratio = None;
+                    self.recognize_drag_last_seek_at = None;
+                    self.recognize_progress_hit = None;
+                    self.recognize_lyrics = Vec::new();
+                    self.recognize_lyrics_loading = false;
+                    self.recognize_lyrics_rx = None;
+                    self.recognize_cover = CoverFetchState::default();
                     self.recognition.phase = RecognitionPhase::Idle;
                     self.recognition.result = None;
                 }

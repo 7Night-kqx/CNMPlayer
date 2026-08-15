@@ -463,17 +463,20 @@ impl ApiState {
                     .get("size")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                let format_type = entry
+let format_type = entry
                     .get("type")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_lowercase())
                     .unwrap_or_else(|| "mp3".to_string());
+                eprintln!(
+                    "[RECOGNIZE-DEBUG] song_stream_url song_id={song_id} level={level} via=v1 url={url} format={format_type} size={size} trial={is_free_trial}"
+                );
                 return Ok(SongUrlResult {
                     url: url.to_string(),
                     is_free_trial,
                     time_ms,
                     size,
-                    format_type,
+                    format_type: format_type.clone(),
                 });
             }
         }
@@ -501,6 +504,9 @@ impl ApiState {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_lowercase())
                     .unwrap_or_else(|| "mp3".to_string());
+                eprintln!(
+                    "[RECOGNIZE-DEBUG] song_stream_url song_id={song_id} level={level} via=fallback url={url} format={format_type} size={size} trial={is_free_trial}"
+                );
                 return Ok(SongUrlResult {
                     url: url.to_string(),
                     is_free_trial,
@@ -511,6 +517,9 @@ impl ApiState {
             }
         }
 
+        eprintln!(
+            "[RECOGNIZE-DEBUG] song_stream_url song_id={song_id} level={level} NOT_FOUND"
+        );
         Err(anyhow!(
             "song stream url not found for id {} at level {}",
             song_id,
