@@ -4103,6 +4103,7 @@ pub liked_song_ids: HashSet<String>,
     pub save_metadata_fetch_key: Option<crate::data::remote_fetch::TrackKey>,
     pub save_metadata_fetch_source: Option<crate::data::remote_fetch::FetchSource>,
     pub save_metadata_fetch_start: Option<Instant>,
+    pub save_metadata_direct: bool,
     save_metadata_remote_fetch_tx: Option<std::sync::mpsc::Sender<crate::data::remote_fetch::RemoteFetchRequest>>,
     save_metadata_remote_fetch_rx: Option<std::sync::mpsc::Receiver<crate::data::remote_fetch::RemoteFetchResult>>,
 }
@@ -4423,6 +4424,7 @@ cover_cache_dir,
             save_metadata_fetch_key: None,
             save_metadata_fetch_source: None,
             save_metadata_fetch_start: None,
+            save_metadata_direct: false,
             save_metadata_remote_fetch_tx: None,
             save_metadata_remote_fetch_rx: None,
         };
@@ -4798,6 +4800,7 @@ cover_cache_dir,
 
         if self.recognition.active()
             && self.download_confirm.is_none()
+            && !self.save_metadata_active
             && !self.cloud_upload_panel.is_fully_open()
         {
             self.handle_recognize_key(key).await;
@@ -15520,6 +15523,12 @@ self.audio_player.stop();
                     self.recognition.result = None;
                 }
                 _ => {
+                    // O 键：主播放器播放本地文件时，把识别到歌曲的元数据写入该本地文件
+                    // （直达 SaveConfirm，识别结果即元数据来源）。
+                    if keybind_matches(&self.config.keybind_save_metadata_focused, key) {
+                        self.start_recognize_save_metadata().await;
+                        return;
+                    }
                     // G 键下载所识别歌曲（复用主页下载管线：预解析 URL → 确认弹窗）。
                     if keybind_matches(&self.config.keybind_download_song, key) {
                         if let Some(res) = self.recognition.result.clone() {
@@ -16642,6 +16651,77 @@ fn tick_cloud_upload(&mut self) {
         self.save_metadata_active = true;
         self.save_metadata_matched_online_id = None;
         self.save_metadata_picked_item = None;
+        self.save_metadata_direct = false;
+    }
+
+    /// 听歌识曲结果页 O 键：主播放器播放本地文件时，把识别到歌曲的元数据
+    /// （标题/歌手/专辑/歌词/封面）直达 SaveConfirm 弹窗写入该本地文件。
+    /// 识别结果即元数据来源，跳过 SourceSelect/Fetching；确认后由
+    /// confirm_save_metadata 更新 local_match_cache/本地库列表等缓存。
+    pub async fn start_recognize_save_metadata(&mut self) {
+        let Some(res) = self.recognition.result.clone() else {
+            return;
+        };
+        let Some(now) = self.now_playing.clone() else {
+            self.set_toast("仅支持本地文件 / Local files only");
+            return;
+        };
+        if !now.is_local {
+            self.set_toast("仅支持本地文件 / Local files only");
+            return;
+        }
+        let Some(path) = now.file_path.clone() else {
+            self.set_toast("仅支持本地文件 / Local files only");
+            return;
+        };
+        if !path.exists() {
+            self.set_toast("文件不存在 / File not found");
+            return;
+        }
+        let file_meta = crate::data::metadata::read_metadata(&path).ok();
+        let file_title = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.title.clone());
+        let file_artist = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.artist.clone());
+        let file_album = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.album.clone());
+        let file_date = file_meta.as_ref().and_then(|m| m.date);
+        let file_has_cover = file_meta.as_ref().map_or(false, |m| m.cover.is_some());
+        let file_has_lyrics = file_meta.as_ref().and_then(|m| m.lyrics.as_ref()).map_or(false, |l| !l.is_empty());
+        let file_has_trans = file_meta.as_ref().and_then(|m| m.lyrics.as_ref()).map_or(false, |l| {
+            l.iter().any(|line| line.trans.is_some() || line.roma.is_some())
+        });
+        let file_cover = file_meta.as_ref().and_then(|m| m.cover.clone());
+        let matched_lyrics = if self.recognize_lyrics.is_empty() {
+            None
+        } else {
+            Some(self.recognize_lyrics.clone())
+        };
+        let matched_cover = match self.recognize_cover.url.as_deref() {
+            Some(url) => self.api.fetch_cover_bytes(url).await.ok().map(Arc::new),
+            None => None,
+        };
+        self.save_metadata_target = Some(now);
+        self.save_metadata_matched_online_id = Some(res.song_id);
+        self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
+            path,
+            file_title,
+            file_artist,
+            file_album,
+            file_date,
+            file_has_cover,
+            file_has_lyrics,
+            file_has_trans,
+            file_cover,
+            matched_title: res.song_name,
+            matched_artist: res.artist,
+            matched_album: res.album,
+            matched_date: None,
+            matched_cover,
+            matched_lyrics,
+            selections: self.config.save_selections.clone(),
+            focus: 0,
+        });
+        self.save_metadata_phase = SaveMetadataPhase::SaveConfirm;
+        self.save_metadata_direct = true;
+        self.save_metadata_active = true;
     }
 
     fn save_metadata_source_track(&self) -> Option<PlaybackTrack> {
@@ -16954,7 +17034,13 @@ fn tick_cloud_upload(&mut self) {
                 let _ = self.config.save();
             }
             self.save_metadata_pending_save = None;
-            self.save_metadata_phase = SaveMetadataPhase::SourceSelect;
+            if self.save_metadata_direct {
+                // 识别页直达 SaveConfirm：取消直接结束，返回识别结果页（不进选源页）。
+                self.save_metadata_direct = false;
+                self.save_metadata_active = false;
+            } else {
+                self.save_metadata_phase = SaveMetadataPhase::SourceSelect;
+            }
         } else {
             self.save_metadata_active = false;
         }
@@ -17065,6 +17151,7 @@ fn tick_cloud_upload(&mut self) {
         }
         self.config.save_selections = info.selections;
         let _ = self.config.save();
+        self.save_metadata_direct = false;
         self.save_metadata_active = false;
     }
 
