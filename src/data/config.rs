@@ -1396,10 +1396,10 @@ mod tests {
         let cases = [
             ("off", GraphicsProtocol::Off),
             ("halfblocks", GraphicsProtocol::Halfblocks),
-            ("auto", GraphicsProtocol::Halfblocks),
-            ("sixel", GraphicsProtocol::Halfblocks),
-            ("kitty", GraphicsProtocol::Halfblocks),
-            ("iterm2", GraphicsProtocol::Halfblocks),
+            ("auto", GraphicsProtocol::Kitty),
+            ("sixel", GraphicsProtocol::Kitty),
+            ("kitty", GraphicsProtocol::Kitty),
+            ("iterm2", GraphicsProtocol::Kitty),
         ];
 
         for (raw, expected) in cases {
