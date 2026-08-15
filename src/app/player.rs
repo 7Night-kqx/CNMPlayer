@@ -1,0 +1,1011 @@
+use crate::app::streaming::{StreamingDownload, StreamingReader, StreamingState};
+use crate::data::assets;
+use crate::data::config::{CacheCleanStrategy, Config};
+use crate::app::state::{EQ_BANDS, EQ_FREQS_HZ, EqSettings};
+use anyhow::{Context, Result, anyhow};
+use directories::BaseDirs;
+use rodio::{Decoder, MixerDeviceSink, Player, Source};
+use std::fs;
+use std::fs::File;
+use std::io::{BufReader, Seek, SeekFrom};
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::watch::Receiver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPlayerState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+/// A fully decoded, ready-to-play stream for a detached streaming seek
+/// restart (built off the main event loop).
+pub struct StreamingRestartPackage {
+    pub decoder: Box<dyn Source<Item = f32> + Send>,
+    pub progress_rx: Receiver<(u64, u64)>,
+    pub song_id: String,
+    pub seek_start: Duration,
+    pub total_duration: Option<Duration>,
+    pub url_fingerprint: String,
+    /// A brand-new download owned by this restart (full re-download fallback).
+    /// `None` for a local buffer seek, which reuses the existing download.
+    pub download: Option<StreamingDownload>,
+    /// Whether the restarted stream is a lossless format (affects local seeks).
+    pub lossless: bool,
+}
+
+pub struct AudioPlayer {
+    device_sink: Option<MixerDeviceSink>,
+    sink: Option<Player>,
+    cache_dir: PathBuf,
+    current_song_id: Option<String>,
+    current_file_path: Option<PathBuf>,
+    total_duration: Option<Duration>,
+    paused_position: Duration,
+    started_at: Option<Instant>,
+    eq: EqSettings,
+    eq_params: Arc<EqParams>,
+    /// Receives buffer progress updates pushed from StreamingReader.
+    progress_rx: Option<Receiver<(u64, u64)>>,
+    /// URL fingerprint of the currently playing online song, used to select the
+    /// correct cache file (a proxy/source change yields a new fingerprint, so a
+    /// stale cache from a previous source is never reused).
+    current_url_fingerprint: Option<String>,
+    /// The live download of the current online song. Kept alive across sink
+    /// swaps so seeks can re-decode the local `.part` file without re-requesting
+    /// the source.
+    current_download: Option<StreamingDownload>,
+    /// Whether the current online stream is a lossless format.
+    current_stream_lossless: bool,
+    /// This app's own volume (independent of the system mixer), applied to each
+    /// rodio sink. Used by the fullscreen volume control.
+    app_volume: f32,
+}
+
+impl AudioPlayer {
+    pub fn new(config: &Config) -> Self {
+        let cache_root = resolve_cache_root(config);
+        let cache_dir = cache_root.join("audio");
+        let eq = EqSettings {
+            bands_db: config.eq_bands_db,
+        }
+        .clamp();
+        let eq_params = Arc::new(EqParams::new());
+        eq_params.set_from(eq);
+
+        if config.cache.clean_on_startup {
+            let _ = cleanup_cache_dir(&cache_dir, &config.cache);
+        }
+        let _ = fs::create_dir_all(&cache_dir);
+
+        let mut player = Self {
+            device_sink: None,
+            sink: None,
+            cache_dir,
+            current_song_id: None,
+            current_file_path: None,
+            total_duration: None,
+            paused_position: Duration::from_secs(0),
+            started_at: None,
+            eq,
+            eq_params,
+            progress_rx: None,
+            current_url_fingerprint: None,
+            current_download: None,
+            current_stream_lossless: false,
+            app_volume: 1.0,
+        };
+
+        if let Err(err) = player.ensure_output_device_sink() {
+            log::warn!("audio output unavailable at startup: {}", err);
+        }
+
+        player
+    }
+
+    pub fn play_cached_song(
+        &mut self,
+        song_id: &str,
+        quality_level: &str,
+        url_fingerprint: &str,
+    ) -> Result<bool> {
+        self.ensure_output_device_sink()?;
+        let fp_path = self.cached_song_path(song_id, quality_level, url_fingerprint);
+        let legacy_path = self.cached_song_path(song_id, quality_level, "");
+        let (file_path, effective_fingerprint) = if is_nonempty_file(&fp_path) {
+            (fp_path, url_fingerprint.to_string())
+        } else if is_nonempty_file(&legacy_path) {
+            // Fell back to the legacy (pre-fingerprint) cache: record that the
+            // current source is the legacy file so later seeks target the same
+            // path instead of a missing fingerprinted file.
+            (legacy_path, String::new())
+        } else {
+            return Ok(false);
+        };
+        self.play_from_file(song_id, file_path)?;
+        self.current_url_fingerprint = Some(effective_fingerprint);
+        Ok(true)
+    }
+
+    pub fn cached_song_path(
+        &self,
+        song_id: &str,
+        quality_level: &str,
+        url_fingerprint: &str,
+    ) -> PathBuf {
+        song_cache_path(&self.cache_dir, song_id, quality_level, url_fingerprint)
+    }
+
+    pub fn play_from_file(&mut self, song_id: &str, file_path: PathBuf) -> Result<()> {
+        let file = File::open(&file_path)
+            .with_context(|| format!("open cached audio failed: {}", file_path.display()))?;
+        let decoder = Decoder::new(BufReader::new(file))
+            .with_context(|| format!("decode cached audio failed: {}", file_path.display()))?;
+        let total_duration = decoder.total_duration();
+        let source = EqSource::new(decoder, self.eq_params.clone());
+
+        let device_sink = self
+            .device_sink
+            .as_ref()
+            .ok_or_else(|| anyhow!("audio output device_sink not initialized"))?;
+        let player = Player::connect_new(device_sink.mixer());
+        player.append(source);
+        player.play();
+        player.set_volume(self.app_volume);
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+
+        self.sink = Some(player);
+        self.current_song_id = Some(song_id.to_string());
+        self.current_file_path = Some(file_path);
+        self.total_duration = total_duration;
+        self.paused_position = Duration::from_secs(0);
+        self.started_at = Some(Instant::now());
+        self.progress_rx = None;
+        self.current_url_fingerprint = None;
+        Ok(())
+    }
+
+    /// Play audio from a streaming reader that downloads while playing.
+    /// The streaming reader handles the background download.
+    /// Progress updates are pushed through `progress_rx`.
+    /// `seek_start` sets the reported playback position (used after a Range
+    /// restart so the progress bar lands on the target, not zero).
+    pub async fn play_streaming(
+        &mut self,
+        reader: StreamingReader,
+        song_id: &str,
+        cache_path: Option<PathBuf>,
+        progress_rx: Receiver<(u64, u64)>,
+        seek_start: Duration,
+        url_fingerprint: &str,
+        download: StreamingDownload,
+        lossless: bool,
+    ) -> Result<()> {
+        self.ensure_output_device_sink()?;
+
+        // Decoder::new() does synchronous reads that may block on network I/O.
+        // Run it on a dedicated blocking thread so the tokio event loop stays responsive.
+        let sid = song_id.to_string();
+        let decoder = tokio::task::spawn_blocking(move || {
+            Decoder::new(reader)
+                .with_context(|| format!("decode streaming audio failed for {}", sid))
+        })
+        .await
+        .context("spawn_blocking for streaming decoder")??;
+
+        let total_duration = decoder.total_duration();
+        let source = EqSource::new(decoder, self.eq_params.clone());
+
+        let device_sink = self
+            .device_sink
+            .as_ref()
+            .context("audio output device_sink not initialized")?;
+        let player = Player::connect_new(device_sink.mixer());
+        player.append(source);
+        player.play();
+        player.set_volume(self.app_volume);
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+
+        self.sink = Some(player);
+        self.current_song_id = Some(song_id.to_string());
+        // The live data lives in the .part file until the download completes;
+        // point seeks at it so dragging works while still streaming.
+        self.current_file_path = cache_path.map(|p| p.with_extension("part"));
+        self.total_duration = total_duration;
+        self.paused_position = seek_start;
+        self.started_at = Some(Instant::now());
+        self.progress_rx = Some(progress_rx);
+        self.current_url_fingerprint = Some(url_fingerprint.to_string());
+        self.current_download = Some(download);
+        self.current_stream_lossless = lossless;
+        Ok(())
+    }
+
+    /// Builds a decoded streaming-restart package without touching `AudioPlayer`,
+    /// so it can run in a detached task without blocking the main loop.
+    /// `full_duration` is the whole song duration (from metadata), used for the
+    /// reported total after the restart — the restarted stream is only a suffix,
+    /// so its own `total_duration()` would be the remaining duration.
+    pub async fn build_streaming_restart(
+        reader: StreamingReader,
+        progress_rx: Receiver<(u64, u64)>,
+        song_id: String,
+        target: Duration,
+        full_duration: Duration,
+        force_decoder_skip: Option<Duration>,
+        url_fingerprint: String,
+        download: Option<StreamingDownload>,
+        lossless: bool,
+    ) -> Result<StreamingRestartPackage> {
+        let seek_start = target;
+        let mut decoder_skip = force_decoder_skip.unwrap_or(Duration::ZERO);
+        // If the server ignored a Range restart (returned a 200 full body), the
+        // audio starts at byte 0: skip to the target time and keep the position.
+        if decoder_skip == Duration::ZERO && reader.requested_start_offset() > 0 {
+            reader.wait_for_headers(Duration::from_secs(10)).await;
+            if reader.actual_start_offset() == 0 {
+                decoder_skip = target;
+            }
+        }
+        eprintln!(
+            "[STREAM-SEEK] build_streaming_restart: song_id={} target={:?} requested_offset={} actual_offset={} decoder_skip={:?}",
+            song_id,
+            target,
+            reader.requested_start_offset(),
+            reader.actual_start_offset(),
+            decoder_skip,
+        );
+
+        let sid = song_id.clone();
+        let decoder = tokio::task::spawn_blocking(move || {
+            Decoder::new(reader)
+                .with_context(|| format!("decode streaming audio failed for {}", sid))
+        })
+        .await
+        .context("spawn_blocking for streaming decoder")??;
+        let decoder_total = decoder.total_duration();
+        eprintln!(
+            "[STREAM-SEEK] decoder ready: decoder_total={:?} using full_duration={:?}",
+            decoder_total, full_duration,
+        );
+
+        let decoder: Box<dyn Source<Item = f32> + Send> = if decoder_skip > Duration::ZERO {
+            // Prefer the decoder's native seek (FLAC seek table, O(log n)) over
+            // frame-by-frame decoding+discarding, which is very slow on lossless.
+            let mut decoder = decoder;
+            if decoder.try_seek(decoder_skip).is_ok() {
+                Box::new(decoder)
+            } else {
+                Box::new(decoder.skip_duration(decoder_skip))
+            }
+        } else {
+            Box::new(decoder)
+        };
+
+        Ok(StreamingRestartPackage {
+            decoder,
+            progress_rx,
+            song_id,
+            seek_start,
+            total_duration: Some(full_duration),
+            url_fingerprint,
+            download,
+            lossless,
+        })
+    }
+
+    /// Builds a seek package that re-decodes the CURRENT download's local
+    /// `.part` file — no URL resolution and no new network request. The new
+    /// decoder blocks (via the shared download state) only until the downloader
+    /// writes the target bytes, matching how the official client seeks within
+    /// its buffer.
+    ///
+    /// `state`/`tmp_path` are cloned out of the live `StreamingDownload` before
+    /// the detached task is spawned; the download itself stays owned by the
+    /// `AudioPlayer`, so its writer keeps running across the sink swap.
+    pub async fn build_local_seek_package(
+        state: Arc<StreamingState>,
+        tmp_path: PathBuf,
+        song_id: String,
+        target: Duration,
+        ratio: f32,
+        full_duration: Duration,
+        progress_rx: Receiver<(u64, u64)>,
+        url_fingerprint: String,
+        lossless: bool,
+    ) -> Result<StreamingRestartPackage> {
+        let reader = StreamingReader::open(state.clone(), tmp_path, 0)?;
+
+        let sid = song_id.clone();
+        let decoder = tokio::task::spawn_blocking(move || {
+            if lossless {
+                // FLAC/APE/WAV must be decoded from the leading metadata, then
+                // jumped with the decoder's native seek table.
+                let mut decoder = Decoder::new(reader)
+                    .with_context(|| format!("decode local stream failed for {}", sid))?;
+                if decoder.try_seek(target).is_ok() {
+                    Ok::<_, anyhow::Error>(Box::new(decoder)
+                        as Box<dyn Source<Item = f32> + Send>)
+                } else {
+                    Ok::<_, anyhow::Error>(Box::new(decoder.skip_duration(target))
+                        as Box<dyn Source<Item = f32> + Send>)
+                }
+            } else {
+                // Lossy formats decode fine from a mid-file byte offset: seek the
+                // underlying file (blocks until the downloader reaches it) and
+                // start decoding there directly.
+                let total = state.total_bytes();
+                let target_byte = (total as f64 * ratio as f64).round() as u64;
+                let mut reader = reader;
+                reader.seek(SeekFrom::Start(target_byte))?;
+                let decoder = Decoder::new(reader)
+                    .with_context(|| format!("decode local stream failed for {}", sid))?;
+                Ok::<_, anyhow::Error>(Box::new(decoder)
+                    as Box<dyn Source<Item = f32> + Send>)
+            }
+        })
+        .await
+        .context("spawn_blocking for local stream decoder")??;
+
+        eprintln!(
+            "[STREAM-SEEK] local seek (no re-download): song_id={} target={:?} lossless={}",
+            song_id, target, lossless,
+        );
+
+        Ok(StreamingRestartPackage {
+            decoder,
+            progress_rx,
+            song_id,
+            seek_start: target,
+            total_duration: Some(full_duration),
+            url_fingerprint,
+            download: None,
+            lossless,
+        })
+    }
+
+    /// Applies a ready-made streaming restart package: swaps the sink and
+    /// updates playback state. Synchronous (no network/blocking reads), so it
+    /// is safe to call from the main event loop.
+    pub fn attach_streaming_decoder(
+        &mut self,
+        package: StreamingRestartPackage,
+    ) -> Result<()> {
+        let source = EqSource::new(package.decoder, self.eq_params.clone());
+
+        let device_sink = self
+            .device_sink
+            .as_ref()
+            .context("audio output device_sink not initialized")?;
+        let player = Player::connect_new(device_sink.mixer());
+        player.append(source);
+        player.play();
+        player.set_volume(self.app_volume);
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+
+        self.sink = Some(player);
+        self.current_song_id = Some(package.song_id);
+        // A restarted stream is only a suffix of the song and never cached.
+        self.current_file_path = None;
+        self.total_duration = package.total_duration;
+        self.paused_position = package.seek_start;
+        self.started_at = Some(Instant::now());
+        self.progress_rx = Some(package.progress_rx);
+        self.current_url_fingerprint = Some(package.url_fingerprint);
+        // A local buffer seek carries no download (it reuses the current one);
+        // only a full re-download restart replaces it.
+        if let Some(download) = package.download {
+            self.current_download = Some(download);
+        }
+        self.current_stream_lossless = package.lossless;
+        Ok(())
+    }
+
+    pub fn play_local_file(&mut self, song_id: &str, file_path: PathBuf) -> Result<()> {
+        self.ensure_output_device_sink()?;
+        self.play_from_file(song_id, file_path)
+    }
+
+    pub fn set_eq(&mut self, eq: EqSettings) -> Result<()> {
+        self.eq = eq.clamp();
+        self.eq_params.set_from(self.eq);
+        Ok(())
+    }
+
+    /// Sets this app's own volume (independent of the system mixer) and applies
+    /// it to the current sink. Persisted across sink swaps via `app_volume`.
+    pub fn set_app_volume(&mut self, v: f32) {
+        self.app_volume = v.clamp(0.0, 1.0);
+        if let Some(sink) = self.sink.as_ref() {
+            sink.set_volume(self.app_volume);
+        }
+    }
+
+    pub fn app_volume(&self) -> f32 {
+        self.app_volume
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+
+        if sink.empty() {
+            self.started_at = None;
+            return;
+        }
+
+        if sink.is_paused() {
+            sink.play();
+            self.started_at = Some(Instant::now());
+        } else {
+            self.paused_position = self.position();
+            sink.pause();
+            self.started_at = None;
+        }
+    }
+
+    pub fn state(&self) -> AudioPlayerState {
+        let Some(sink) = self.sink.as_ref() else {
+            return AudioPlayerState::Stopped;
+        };
+
+        if sink.empty() {
+            return AudioPlayerState::Stopped;
+        }
+
+        if sink.is_paused() {
+            AudioPlayerState::Paused
+        } else {
+            AudioPlayerState::Playing
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
+        self.progress_rx = None;
+        self.current_song_id = None;
+        self.current_file_path = None;
+        self.total_duration = None;
+        self.paused_position = Duration::from_secs(0);
+        self.started_at = None;
+        self.current_download = None;
+        self.current_stream_lossless = false;
+    }
+
+    /// Whether a streaming seek can be served from the local buffer: the current
+    /// song has a live full-body download whose writer keeps running.
+    pub fn can_local_stream_seek(&self) -> bool {
+        self.current_download
+            .as_ref()
+            .map(|d| d.can_local_seek())
+            .unwrap_or(false)
+    }
+
+    /// The live download's shared state + local file path, cloned out for a
+    /// detached local-seek task (the download itself stays owned here).
+    pub fn local_seek_parts(&self) -> Option<(Arc<StreamingState>, PathBuf)> {
+        self.current_download
+            .as_ref()
+            .map(|d| (d.state().clone(), d.local_path().to_path_buf()))
+    }
+
+    /// Whether the current online stream is a lossless format.
+    pub fn stream_is_lossless(&self) -> bool {
+        self.current_stream_lossless
+    }
+
+    /// Clones the current buffer-progress receiver (the underlying watch channel
+    /// is still fed by the live download, so a seek keeps the cache bar moving).
+    pub fn progress_receiver(&self) -> Option<Receiver<(u64, u64)>> {
+        self.progress_rx.clone()
+    }
+
+    /// The URL fingerprint of the current online stream (selects its cache file).
+    pub fn stream_url_fingerprint(&self) -> Option<String> {
+        self.current_url_fingerprint.clone()
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+
+    /// Whether the current track is an in-progress online stream.
+    /// While streaming, seeks must be handled via a Range restart (async),
+    /// not by opening the local cache file.
+    pub fn is_streaming(&self) -> bool {
+        self.progress_rx.is_some()
+    }
+
+    /// Returns the latest buffered progress (downloaded, total).
+    /// Uses watch channel which caches the latest value.
+    pub fn recv_progress(&mut self) -> Option<(u64, u64)> {
+        self.progress_rx.as_mut().map(|rx| *rx.borrow())
+    }
+
+    /// Seeks to the given ratio of the total duration.
+    ///
+    /// Returns `Ok(true)` when the seek was performed, `Ok(false)` when the
+    /// target is beyond the buffered portion of a still-streaming track (the
+    /// seek is skipped so playback keeps running).
+    pub fn seek_to_ratio(&mut self, ratio: f32, fallback_total: Option<Duration>) -> Result<bool> {
+        let mut path = match self.current_file_path.clone() {
+            Some(p) => p,
+            None => return Ok(false),
+        };
+        // A fully-buffered stream renames .part → .audio; retry the cache file.
+        if !path.exists() {
+            let audio_path = path.with_extension("audio");
+            if audio_path.exists() {
+                path = audio_path;
+            }
+        }
+        let Some(total) = self.total_duration.or(fallback_total) else {
+            return Ok(false);
+        };
+
+        let target = Duration::from_secs_f32(total.as_secs_f32() * ratio.clamp(0.0, 1.0));
+
+        // Streaming track: only seek within the buffered range. Seeking past the
+        // downloaded bytes would read EOF on the partial file.
+        if self.progress_rx.is_some() {
+            if let Some((downloaded, total_bytes)) = self.recv_progress() {
+                if total_bytes > 0 && downloaded < total_bytes {
+                    let buffered = Duration::from_secs_f64(
+                        total.as_secs_f64() * (downloaded as f64 / total_bytes as f64),
+                    );
+                    const SEEK_MARGIN: Duration = Duration::from_millis(500);
+                    if target > buffered.saturating_sub(SEEK_MARGIN) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        self.swap_to_local_file(&path, target)?;
+        Ok(true)
+    }
+
+    /// Swaps the current sink for a freshly-decoded local file positioned at
+    /// `target`, preserving the paused/playing state. Used by both local seeks
+    /// and complete-cache seeks.
+    fn swap_to_local_file(&mut self, path: &Path, target: Duration) -> Result<()> {
+        let was_paused = matches!(self.state(), AudioPlayerState::Paused);
+
+        let file = File::open(path)
+            .with_context(|| format!("open cached audio failed: {}", path.display()))?;
+        let decoder = Decoder::new(BufReader::new(file))
+            .with_context(|| format!("decode cached audio failed: {}", path.display()))?;
+        let source = EqSource::new(decoder.skip_duration(target), self.eq_params.clone());
+
+        let device_sink = self
+            .device_sink
+            .as_ref()
+            .ok_or_else(|| anyhow!("audio output device_sink not initialized"))?;
+        let player = Player::connect_new(device_sink.mixer());
+        player.append(source);
+        if was_paused {
+            player.pause();
+        } else {
+            player.play();
+        }
+        player.set_volume(self.app_volume);
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+
+        self.sink = Some(player);
+        self.paused_position = target;
+        self.started_at = if was_paused {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        Ok(())
+    }
+
+    /// Seeks inside a complete cached file, switching playback to the local
+    /// file so no re-download happens. Returns `Ok(false)` when no non-empty
+    /// cache file exists for the song/quality.
+    pub fn seek_cached_file(
+        &mut self,
+        song_id: &str,
+        quality_level: &str,
+        ratio: f32,
+        fallback_total: Option<Duration>,
+    ) -> Result<bool> {
+        // Only seek into the cache that matches the current stream source. When
+        // `current_url_fingerprint` is empty (offline/legacy playback) this is
+        // the legacy file itself; when it is set and the fingerprinted cache is
+        // absent (stream still downloading / stale cache discarded) we return
+        // `Ok(false)` so the streaming seek restart re-downloads from the
+        // current source instead of resurrecting an unverified old cache.
+        let fp = self.current_url_fingerprint.as_deref().unwrap_or("");
+        let file_path = self.cached_song_path(song_id, quality_level, fp);
+        if !is_nonempty_file(&file_path) {
+            return Ok(false);
+        }
+        let Some(total) = self.total_duration.or(fallback_total) else {
+            return Ok(false);
+        };
+        let target = Duration::from_secs_f32(total.as_secs_f32() * ratio.clamp(0.0, 1.0));
+
+        self.swap_to_local_file(&file_path, target)?;
+        self.current_song_id = Some(song_id.to_string());
+        self.current_file_path = Some(file_path);
+        self.progress_rx = None;
+        Ok(true)
+    }
+
+    pub fn position(&self) -> Duration {
+        match self.state() {
+            AudioPlayerState::Playing => self
+                .started_at
+                .map(|started| self.paused_position.saturating_add(started.elapsed()))
+                .unwrap_or(self.paused_position),
+            AudioPlayerState::Paused | AudioPlayerState::Stopped => self.paused_position,
+        }
+    }
+
+    fn ensure_output_device_sink(&mut self) -> Result<()> {
+        if self.device_sink.is_some() {
+            return Ok(());
+        }
+
+        let mut device_sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .context("open default audio output failed")?;
+        device_sink.log_on_drop(false);
+        self.device_sink = Some(device_sink);
+        Ok(())
+    }
+}
+
+struct EqParams {
+    bands_db_x10: [AtomicI32; EQ_BANDS],
+}
+
+impl EqParams {
+    fn new() -> Self {
+        Self {
+            bands_db_x10: std::array::from_fn(|_| AtomicI32::new(0)),
+        }
+    }
+
+    fn set_from(&self, eq: EqSettings) {
+        let eq = eq.clamp();
+        for (idx, value) in eq.bands_db.iter().enumerate() {
+            self.bands_db_x10[idx].store((value * 10.0).round() as i32, Ordering::Relaxed);
+        }
+    }
+
+    fn load_db(&self) -> [f32; EQ_BANDS] {
+        std::array::from_fn(|idx| self.bands_db_x10[idx].load(Ordering::Relaxed) as f32 / 10.0)
+    }
+
+    fn load_db_x10(&self) -> [i32; EQ_BANDS] {
+        std::array::from_fn(|idx| self.bands_db_x10[idx].load(Ordering::Relaxed))
+    }
+}
+
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct BiquadState {
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+fn biquad_peaking(fs: f32, f0: f32, q: f32, gain_db: f32) -> BiquadCoeffs {
+    let fs = if fs > 0.0 { fs } else { 44100.0 };
+    let f0 = f0.clamp(10.0, fs * 0.45);
+    let q = q.max(0.001);
+
+    let a = 10.0_f32.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f32::consts::PI * (f0 / fs);
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+    let alpha = sin_w0 / (2.0 * q);
+
+    let b0 = 1.0 + alpha * a;
+    let b1 = -2.0 * cos_w0;
+    let b2 = 1.0 - alpha * a;
+    let a0 = 1.0 + alpha / a;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha / a;
+
+    BiquadCoeffs {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+    }
+}
+
+fn biquad_process(coeffs: &BiquadCoeffs, state: &mut BiquadState, input: f32) -> f32 {
+    let output = coeffs.b0 * input + coeffs.b1 * state.x1 + coeffs.b2 * state.x2
+        - coeffs.a1 * state.y1
+        - coeffs.a2 * state.y2;
+    state.x2 = state.x1;
+    state.x1 = input;
+    state.y2 = state.y1;
+    state.y1 = output;
+    output
+}
+
+struct EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    inner: S,
+    channels: NonZero<u16>,
+    idx: usize,
+    params: Arc<EqParams>,
+    last_db_x10: [i32; EQ_BANDS],
+    coeffs: [BiquadCoeffs; EQ_BANDS],
+    states: Vec<BiquadState>,
+}
+
+impl<S> EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn new(inner: S, params: Arc<EqParams>) -> Self {
+        let channels = inner.channels();
+        let fs = inner.sample_rate().get() as f32;
+        let eq_db = params.load_db();
+        let last_db_x10 = params.load_db_x10();
+        let coeffs =
+            std::array::from_fn(|idx| biquad_peaking(fs, EQ_FREQS_HZ[idx], 1.0, eq_db[idx]));
+        let states = vec![BiquadState::default(); (channels.get() as usize) * EQ_BANDS];
+
+        Self {
+            inner,
+            channels,
+            idx: 0,
+            params,
+            last_db_x10,
+            coeffs,
+            states,
+        }
+    }
+
+    fn state_index(&self, channel: usize, band: usize) -> usize {
+        channel * EQ_BANDS + band
+    }
+}
+
+impl<S> Iterator for EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.params.load_db_x10();
+        if current != self.last_db_x10 {
+            let fs = self.inner.sample_rate().get() as f32;
+            let eq_db = self.params.load_db();
+            self.coeffs =
+                std::array::from_fn(|idx| biquad_peaking(fs, EQ_FREQS_HZ[idx], 1.0, eq_db[idx]));
+            self.last_db_x10 = current;
+        }
+
+        let input = self.inner.next()?;
+        let channel =
+            (self.idx % (self.channels.get() as usize)).min(self.channels.get() as usize - 1);
+        self.idx = self.idx.wrapping_add(1);
+
+        let mut output = input;
+        for band in 0..EQ_BANDS {
+            let state_idx = self.state_index(channel, band);
+            output = biquad_process(&self.coeffs[band], &mut self.states[state_idx], output);
+        }
+        Some(output)
+    }
+}
+
+impl<S> Source for EqSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+fn is_nonempty_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > 0
+}
+
+fn sanitize_cache_key(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == '_' {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "exhigh".to_string()
+    } else {
+        out
+    }
+}
+
+/// Computes the on-disk cache path for a song/quality. An empty
+/// `url_fingerprint` yields the legacy (pre-fingerprint) filename, so the old
+/// cache format is still discovered as a fallback.
+pub(crate) fn song_cache_path(
+    cache_dir: &Path,
+    song_id: &str,
+    quality_level: &str,
+    url_fingerprint: &str,
+) -> PathBuf {
+    let quality = sanitize_cache_key(quality_level);
+    if url_fingerprint.is_empty() {
+        cache_dir.join(format!("{}__{}.audio", song_id, quality))
+    } else {
+        cache_dir
+            .join(format!("{}__{}__{}.audio", song_id, quality, url_fingerprint))
+    }
+}
+
+/// Derives a stable cache fingerprint from a streaming URL: the query string
+/// (signed/expiring parameters) is stripped and the remaining host+path is
+/// hashed. A proxy or source change yields a different host/path, hence a
+/// different fingerprint, so caches from a different source are never reused.
+pub(crate) fn cache_fingerprint_for_url(url: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let base = url.split('?').next().unwrap_or(url);
+    let mut hasher = DefaultHasher::new();
+    base.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+pub(crate) fn resolve_cache_root(config: &Config) -> PathBuf {
+    if let Some(custom) = config
+        .cache
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(custom);
+    }
+
+    system_cache_root().unwrap_or_else(|| assets::resolve_asset_path(Path::new("cache")))
+}
+
+fn system_cache_root() -> Option<PathBuf> {
+    BaseDirs::new().map(|dirs| dirs.cache_dir().join("cnmplayer"))
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(crate) fn cleanup_cache_dir(
+    cache_dir: &Path,
+    policy: &crate::data::config::CacheConfig,
+) -> Result<()> {
+    let mut entries = list_cache_entries(cache_dir)?;
+
+    if matches!(
+        policy.clean_strategy,
+        CacheCleanStrategy::Age | CacheCleanStrategy::Both
+    ) && policy.max_age_days > 0
+    {
+        let now = SystemTime::now();
+        let ttl = Duration::from_secs(policy.max_age_days.saturating_mul(24 * 60 * 60));
+        entries.retain(|entry| {
+            let expired = now
+                .duration_since(entry.modified)
+                .map(|elapsed| elapsed > ttl)
+                .unwrap_or(false);
+            if expired {
+                let _ = fs::remove_file(&entry.path);
+                return false;
+            }
+            true
+        });
+    }
+
+    if matches!(
+        policy.clean_strategy,
+        CacheCleanStrategy::Size | CacheCleanStrategy::Both
+    ) && policy.max_size_mb > 0
+    {
+        let limit_bytes = policy.max_size_mb.saturating_mul(1024 * 1024);
+        let mut total_bytes = entries.iter().map(|entry| entry.size).sum::<u64>();
+
+        if total_bytes > limit_bytes {
+            entries.sort_by_key(|entry| entry.modified);
+            for entry in entries {
+                if total_bytes <= limit_bytes {
+                    break;
+                }
+                if fs::remove_file(&entry.path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(entry.size);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn list_cache_entries(cache_dir: &Path) -> Result<Vec<CacheEntry>> {
+    let mut out = Vec::new();
+
+    if !cache_dir.is_dir() {
+        return Ok(out);
+    }
+
+    for entry in fs::read_dir(cache_dir)
+        .with_context(|| format!("read cache dir failed: {}", cache_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+
+        let metadata = entry
+            .metadata()
+            .with_context(|| format!("read cache metadata failed: {}", path.display()))?;
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+        out.push(CacheEntry {
+            path,
+            size: metadata.len(),
+            modified,
+        });
+    }
+
+    Ok(out)
+}
