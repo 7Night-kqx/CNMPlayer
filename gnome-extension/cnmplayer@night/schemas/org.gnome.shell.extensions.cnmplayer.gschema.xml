@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.cnmplayer"
+          path="/org/gnome/shell/extensions/cnmplayer-night/">
+    <key type="b" name="lyrics-position-left">
+      <default>false</default>
+      <summary>Show lyrics on the left side of the panel</summary>
+      <description>When enabled, the lyrics label is placed on the left side of the top panel instead of the right.</description>
+    </key>
+    <key type="i" name="lyrics-width">
+      <default>600</default>
+      <range min="50" max="1200"/>
+      <summary>Maximum width of the lyrics label</summary>
+      <description>The lyrics label will be truncated with an ellipsis when it exceeds this width (in pixels).</description>
+    </key>
+    <key type="b" name="lyrics-adaptive-width">
+      <default>false</default>
+      <summary>Adaptive lyrics width</summary>
+      <description>When enabled, the lyrics label automatically fills the available panel space, up to the center date/time.</description>
+    </key>
+    <key type="b" name="show-lyrics">
+      <default>true</default>
+      <summary>Show lyrics label in the panel</summary>
+      <description>When disabled, the independent lyrics label is hidden from the top panel.</description>
+    </key>
+    <key type="b" name="show-cover">
+      <default>true</default>
+      <summary>Show song cover in the menu</summary>
+      <description>When enabled, the current song cover art is shown as a square thumbnail beside the title and artist in the panel menu.</description>
+    </key>
+    <key type="s" name="lyrics-font">
+      <default>""</default>
+      <summary>Lyrics font family</summary>
+      <description>Font family name for the lyrics label (e.g. "Noto Sans CJK SC"). Leave empty for the system default.</description>
+    </key>
+    <key type="d" name="lyrics-font-size">
+      <default>11.0</default>
+      <range min="6" max="72"/>
+      <summary>Lyrics font size</summary>
+      <description>Font size of the lyrics label in points.</description>
+    </key>
+    <key type="d" name="lyrics-letter-spacing">
+      <default>1.0</default>
+      <range min="-5" max="20"/>
+      <summary>Lyrics letter spacing</summary>
+      <description>Extra spacing between letters in pixels. Negative values tighten spacing.</description>
+    </key>
+    <key type="d" name="lyrics-offset">
+      <default>0.0</default>
+      <range min="-10" max="10"/>
+      <summary>Lyrics time offset (seconds)</summary>
+      <description>Adjust lyrics timing. Positive values shift lyrics forward (appear earlier), negative values shift them backward (appear later). Useful when lyrics are out of sync with the audio.</description>
+    </key>
+    <key type="b" name="lyrics-show-title">
+      <default>true</default>
+      <summary>Show song title before lyrics</summary>
+      <description>When enabled, the independent lyrics label shows the song title followed by the current lyric line.</description>
+    </key>
+    <key type="s" name="lyrics-color">
+      <default>""</default>
+      <summary>Lyrics font color</summary>
+      <description>CSS color string for the lyrics label text (e.g. "#ffcc00" or "red"). Leave empty for the default panel text color.</description>
+    </key>
+    <key type="b" name="lyrics-auto-color">
+      <default>true</default>
+      <summary>Auto color lyrics from cover</summary>
+      <description>When enabled, the lyrics label color is automatically set to the average color of the current cover art.</description>
+    </key>
+    <key type="b" name="panel-position-left">
+      <default>false</default>
+      <summary>Place CNMPlayer Controller icon on the left side</summary>
+      <description>When enabled, the CNMPlayer Controller panel button is placed on the left side of the top bar instead of the right.</description>
+    </key>
+    <key type="s" name="language">
+      <default>"en"</default>
+      <summary>Interface language</summary>
+      <description>Language used for the extension menu and settings UI. "en" for English, "zh" for Chinese.</description>
+    </key>
+  </schema>
+</schemalist>

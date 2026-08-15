@@ -1,0 +1,314 @@
+use crate::app::{App, SearchItem};
+use crate::data::config::Language;
+use crate::ui::page_lyrics;
+use crate::ui::player_bar;
+use crate::ui::render_key_hint;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub fn draw_search(frame: &mut Frame, app: &mut App) {
+    app.clear_player_bar_hits();
+    app.clear_content_hits();
+
+    let size = frame.area();
+    frame.render_widget(Block::default().style(base_bg_style(app)), size);
+
+    if size.width < 42 || size.height < 14 {
+        frame.render_widget(
+            Paragraph::new(match app.config.language {
+                Language::Zh => "终端窗口过小",
+                Language::En => "Terminal too small",
+            })
+            .style(Style::default().fg(app.theme.color_subtext())),
+            size,
+        );
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(player_bar::PLAYER_BAR_HEIGHT),
+        ])
+        .split(size);
+
+    draw_result_panel(frame, app, rows[0]);
+    if app.config.page_lyrics {
+        let panel_area = page_lyrics::overlay_panel_area(rows[0]);
+        page_lyrics::draw_page_lyrics_panel(frame, app, panel_area);
+    }
+
+    player_bar::draw_collapsed_player_bar(frame, app, rows[1]);
+}
+
+fn draw_result_panel(frame: &mut Frame, app: &mut App, area: Rect) {
+    let inner = area.inner(ratatui::layout::Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    if inner.width < 10 || inner.height < 2 {
+        return;
+    }
+
+    let list_height = if app.config.show_hints {
+        inner.height.saturating_sub(1)
+    } else {
+        inner.height
+    };
+    if list_height == 0 {
+        return;
+    }
+
+    let list_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: list_height,
+    };
+    let hint_rect = Rect {
+        x: inner.x,
+        y: inner.y + list_height,
+        width: inner.width,
+        height: 1,
+    };
+
+    let visible = list_area.height as usize;
+    app.search.set_visible_rows(visible);
+    let offset = app.search.effective_scroll_offset();
+
+    for (line_idx, item_idx) in (offset..app.search.results.len()).take(visible).enumerate() {
+        let row_y = list_area.y + line_idx as u16;
+        let row = Rect {
+            x: list_area.x,
+            y: row_y,
+            width: list_area.width,
+            height: 1,
+        };
+
+        app.push_search_item_hit(
+            crate::app::HitRect {
+                x: row.x,
+                y: row.y,
+                width: row.width,
+                height: row.height,
+            },
+            item_idx,
+        );
+
+        let item = &app.search.results[item_idx];
+        let focused = item_idx == app.search.focused_idx;
+        render_search_row(frame, app, row, item_idx, item, focused);
+    }
+
+    if app.config.show_hints && list_height < inner.height {
+        let items: Vec<(&str, &str, &str)> = vec![
+            ("Enter 打开/播放", "Enter open/play", "Enter"),
+            (
+                "设为下一首",
+                "Set next-up",
+                app.config.keybind_list_next_up.as_str(),
+            ),
+            (
+                "加入队列",
+                "Add to queue",
+                app.config.keybind_list_add_to_queue.as_str(),
+            ),
+            ("Esc 返回", "Esc back", "Esc"),
+            ("后缀", "Suffix", "@single/@album/@list"),
+        ];
+        render_key_hint(frame, app, hint_rect, &items);
+    }
+}
+
+fn render_search_row(
+    frame: &mut Frame,
+    app: &App,
+    row: Rect,
+    item_idx: usize,
+    item: &SearchItem,
+    focused: bool,
+) {
+    let is_now_playing = app.is_now_playing_song(item.song_id.as_deref());
+    let is_next_up = app.is_next_up_song(item.song_id.as_deref());
+    let zebra_bg = if app.config.transparent_background {
+        None
+    } else if item_idx.is_multiple_of(2) {
+        Some(app.theme.color_base())
+    } else {
+        Some(app.theme.color_surface())
+    };
+
+    let next_up_label = if is_next_up { " ▶N " } else { "" };
+    let is_vip = item.fee.map_or(false, |f| f == 1 || f == 4);
+    let row_style = if focused {
+        Style::default()
+            .fg(app.theme.color_base())
+            .bg(app.theme.color_accent())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        let mut style = Style::default().fg(if is_now_playing {
+            app.theme.color_accent3()
+        } else if is_next_up {
+            app.theme.color_accent()
+        } else if is_vip {
+            ratatui::style::Color::Rgb(100, 100, 130)
+        } else {
+            app.theme.color_text()
+        });
+        if is_now_playing {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if let Some(bg) = zebra_bg {
+            style = style.bg(bg);
+        }
+        style
+    };
+
+    let right = item
+        .type_tag
+        .clone()
+        .filter(|tag| !tag.trim().is_empty())
+        .unwrap_or_else(|| item.right_label.clone());
+
+    let display = match (&item.title, &item.artist) {
+        (Some(title), Some(artist)) => match app.config.list_title_format {
+            crate::data::config::ListTitleFormat::Title => title.clone(),
+            crate::data::config::ListTitleFormat::ArtistTitle => {
+                if artist.is_empty() { title.clone() }
+                else { format!("{} - {}", artist, title) }
+            }
+            crate::data::config::ListTitleFormat::TitleArtist => {
+                if artist.is_empty() { title.clone() }
+                else { format!("{} - {}", title, artist) }
+            }
+        },
+        _ => item.left_label.clone(),
+    };
+    let left = format!("{:02}.{}{}", item_idx + 1, next_up_label, display);
+
+    let liked = item
+        .song_id
+        .as_deref()
+        .map_or(false, |id| app.liked_song_ids.contains(id));
+    let in_cloud = item
+        .song_id
+        .as_deref()
+        .map_or(false, |id| app.cloud_song_ids.contains(id));
+    let is_song_row = item.song_id.is_some();
+    let heart = if is_song_row {
+        if liked {
+            "\u{f004}"
+        } else {
+            "\u{f08a}"
+        }
+    } else {
+        ""
+    };
+    let cloud = if is_song_row && in_cloud {
+        "\u{f0163}"
+    } else {
+        ""
+    };
+    let has_local = is_song_row
+        && app.has_local_copy(
+            item.title.as_deref().unwrap_or(""),
+            item.artist.as_deref().unwrap_or(""),
+            item.duration_ms,
+            item.album.as_deref().unwrap_or(""),
+        );
+    let local = if is_song_row {
+        if has_local {
+            "\u{f058}"
+        } else {
+            "\u{f1599}"
+        }
+    } else {
+        ""
+    };
+    let local_w = display_width(local);
+    let cloud_w = display_width(cloud);
+    let icon_slots = if is_song_row {
+        local_w + 1 + cloud_w + 1 + display_width(heart) + 1
+    } else {
+        0
+    };
+    let reserved = icon_slots + display_width(&right) + 1;
+    let left_max = usize::from(row.width).saturating_sub(reserved);
+    let clipped_left = clip_to_display_width(&left, left_max);
+    let used = display_width(&clipped_left) + icon_slots + display_width(&right);
+    let space = usize::from(row.width).saturating_sub(used).max(1);
+
+    let right_style = if focused { row_style } else { row_style };
+    let heart_style = if focused {
+        row_style
+    } else if liked {
+        row_style.fg(app.theme.color_accent3())
+    } else {
+        row_style.fg(app.theme.color_subtext())
+    };
+    let cloud_style = if focused {
+        row_style
+    } else {
+        row_style.fg(app.theme.color_subtext())
+    };
+    let local_style = if focused {
+        row_style
+    } else {
+        row_style.fg(app.theme.color_subtext())
+    };
+
+    let mut spans = vec![
+        Span::styled(clipped_left, row_style),
+        Span::styled(" ".repeat(space), row_style),
+    ];
+    if is_song_row {
+        if cloud.is_empty() {
+            spans.push(Span::styled(" ".repeat(cloud_w), row_style));
+        } else {
+            spans.push(Span::styled(cloud, cloud_style));
+        }
+        spans.push(Span::styled(" ", row_style));
+        spans.push(Span::styled(local, local_style));
+        spans.push(Span::styled(" ", row_style));
+        spans.push(Span::styled(heart, heart_style));
+        spans.push(Span::styled(" ", row_style));
+    }
+    spans.push(Span::styled(right, right_style));
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), row);
+}
+
+fn base_bg_style(app: &App) -> Style {
+    if app.config.transparent_background {
+        Style::default()
+    } else {
+        Style::default().bg(app.theme.color_base())
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+fn clip_to_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}

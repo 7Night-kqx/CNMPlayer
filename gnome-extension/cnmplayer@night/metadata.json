@@ -1,0 +1,8 @@
+{
+  "name": "CNMPlayer Controller",
+  "description": "Control CNMPlayer terminal music player from GNOME top panel — play/pause, prev/next, shuffle, and lyrics display",
+  "uuid": "cnmplayer@night",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1,
+  "url": ""
+}

@@ -1,0 +1,14 @@
+/mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/deps/serde-fff346310af90a0b.d: /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/build/serde-64d7f0ff6d23609e/out/private.rs
+
+/mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/deps/libserde-fff346310af90a0b.rlib: /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/build/serde-64d7f0ff6d23609e/out/private.rs
+
+/mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/deps/libserde-fff346310af90a0b.rmeta: /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/build/serde-64d7f0ff6d23609e/out/private.rs
+
+/home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/home/night/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/build/serde-64d7f0ff6d23609e/out/private.rs:
+
+# env-dep:OUT_DIR=/mnt/Soft/Fedora/night/Source/Repo/music/CNMPlayer/tools/audio_validate/target/debug/build/serde-64d7f0ff6d23609e/out
