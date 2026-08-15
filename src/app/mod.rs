@@ -2,6 +2,7 @@ mod api;
 mod input;
 mod mpris_bridge;
 pub(crate) mod player;
+pub(crate) mod recognize_player;
 pub(crate) mod state;
 pub(crate) mod streaming;
 
@@ -56,6 +57,7 @@ use api::ApiState;
 use api::SongUrlResult;
 use mpris_bridge::{MprisBridge, MprisControlEvent, MprisSyncPayload};
 use player::{AudioPlayer, AudioPlayerState, StreamingRestartPackage, cache_fingerprint_for_url, cleanup_cache_dir, resolve_cache_root, song_cache_path};
+use recognize_player::RecognizePlayer;
 use streaming::StreamingDownload;
 
 use crate::local_library::{LocalLibrary, LocalTrack};
@@ -141,7 +143,7 @@ const STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Builds the HTTP client and rewritten URL used for streaming (and cache
 /// verification). When the proxy is enabled the CDN URL is rewritten https→http
 /// so unblockneteasemusic can intercept it.
-fn build_stream_client(
+pub(crate) fn build_stream_client(
     api: &ApiState,
     proxy_enabled: bool,
     proxy_address: &str,
@@ -326,8 +328,6 @@ pub struct RecognitionState {
     pub phase: RecognitionPhase,
     pub result: Option<RecognitionOutcome>,
     pub error: Option<String>,
-    /// true 时播放命中位置，false 播整首。
-    pub play_from_position: bool,
 }
 
 impl RecognitionState {
@@ -3963,6 +3963,8 @@ pub liked_song_ids: HashSet<String>,
     pub recognition: RecognitionState,
     #[cfg(feature = "recognize")]
     recognition_rx: Option<Receiver<Result<RecognitionOutcome, String>>>,
+    /// 识别结果弹窗的独立播放器（懒创建，随识别成功建立、关闭弹窗销毁）。
+    pub recognize_player: Option<RecognizePlayer>,
     pub playlist_detail_fetch_rx: Option<Receiver<PlaylistTrackFetchResult>>,
     pub playlist_detail_fetch_loading: bool,
     pub playlist_detail_fetch_playlist_id: Option<String>,
@@ -4278,6 +4280,7 @@ cloud_song_ids: HashSet::new(),
             recognition: RecognitionState::default(),
             #[cfg(feature = "recognize")]
             recognition_rx: None,
+            recognize_player: None,
             playlist_detail_fetch_rx: None,
             playlist_detail_fetch_loading: false,
             playlist_detail_fetch_playlist_id: None,
@@ -4536,6 +4539,9 @@ cover_cache_dir,
         self.tick_lyric_fetch();
         self.tick_cloud_disk_fetch();
         self.tick_recognize();
+        if let Some(rp) = self.recognize_player.as_mut() {
+            rp.tick().await;
+        }
         self.tick_local_track_match();
         self.tick_track_comments().await;
         self.tick_track_detail_info();
@@ -15087,7 +15093,18 @@ self.audio_player.stop();
                         match out {
                             Ok(res) => {
                                 self.recognition.phase = RecognitionPhase::Result;
-                                self.recognition.result = Some(res);
+                                self.recognition.result = Some(res.clone());
+                                // 识别成功即用独立播放器自动播放，从命中位置继续。
+                                if self.recognize_player.is_none() {
+                                    self.recognize_player = Some(RecognizePlayer::new(
+                                        &self.config,
+                                        self.api.clone(),
+                                    ));
+                                }
+                                self.recognize_player
+                                    .as_mut()
+                                    .expect("recognize player just created")
+                                    .play(&res);
                             }
                             Err(e) => {
                                 self.recognition.phase = RecognitionPhase::Error;
@@ -15113,6 +15130,8 @@ self.audio_player.stop();
             if self.recognition.active() {
                 return;
             }
+            // 新识别会话开始：丢弃上一轮弹窗播放器。
+            self.recognize_player = None;
             let Some(sink) = crate::audio::recognize::detect_active_sink() else {
                 self.recognition.phase = RecognitionPhase::Error;
                 self.recognition.error = Some(
@@ -15167,11 +15186,23 @@ self.audio_player.stop();
                 }
             }
             RecognitionPhase::Result => match key.code {
-                KeyCode::Enter => self.play_recognized_song().await,
-                KeyCode::Tab | KeyCode::Char('t') | KeyCode::Char('T') => {
-                    self.recognition.play_from_position = !self.recognition.play_from_position;
+                KeyCode::Char(' ') => {
+                    if let Some(rp) = self.recognize_player.as_mut() {
+                        rp.toggle_play_pause();
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(rp) = self.recognize_player.as_mut() {
+                        rp.seek_by(-recognize_player::RECOGNIZE_SEEK_STEP);
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(rp) = self.recognize_player.as_mut() {
+                        rp.seek_by(recognize_player::RECOGNIZE_SEEK_STEP);
+                    }
                 }
                 KeyCode::Esc => {
+                    self.recognize_player = None;
                     self.recognition.phase = RecognitionPhase::Idle;
                     self.recognition.result = None;
                 }
@@ -15184,37 +15215,6 @@ self.audio_player.stop();
                 }
             }
             RecognitionPhase::Idle => {}
-        }
-    }
-
-    async fn play_recognized_song(&mut self) {
-        let Some(res) = self.recognition.result.clone() else {
-            return;
-        };
-        let play_from = self.recognition.play_from_position && res.start_ms > 0;
-        let start_ms = res.start_ms;
-        let duration_ms = res.duration_ms;
-        let track = PlaybackTrack {
-            song_id: res.song_id.clone(),
-            title: res.song_name.clone(),
-            artist: res.artist.clone(),
-            album: res.album.clone(),
-            duration_ms: res.duration_ms,
-            cover_url: None,
-            cover: None,
-            lyrics: None,
-            is_local: false,
-            file_path: None,
-            lrc_path: None,
-            file_name: None,
-            file_size: None,
-        };
-        self.recognition.phase = RecognitionPhase::Idle;
-        self.recognition.result = None;
-        self.replace_queue_and_play(vec![track], 0).await;
-        if play_from && duration_ms > 0 {
-            let ratio = (start_ms as f32) / (duration_ms as f32);
-            self.seek_to_ratio(ratio.clamp(0.0, 0.999));
         }
     }
 

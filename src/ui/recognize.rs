@@ -5,7 +5,6 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 const MAX_DIALOG_W: u16 = 96;
 
@@ -158,32 +157,91 @@ fn build_result(app: &App) -> (String, Vec<(String, Style)>) {
 
     lines.push((String::new(), Style::default()));
 
-    let pos_txt = match app.config.language {
-        Language::Zh => {
-            if app.recognition.play_from_position {
-                "从识别命中位置播放（已开启）"
-            } else {
-                "从识别命中位置播放（已关闭）"
+    // 独立播放器状态：进度条 + 时间 + 播放态（若有播放器）。
+    let player = app.recognize_player.as_ref();
+    let player_state = player.map(|rp| {
+        (
+            rp.position(),
+            rp.total_duration(),
+            rp.state() == crate::app::player::AudioPlayerState::Playing,
+        )
+    });
+
+    if let Some((pos, total, _)) = player_state {
+        if !total.is_zero() {
+            let bar_w = (MAX_DIALOG_W as usize).saturating_sub(14).max(10);
+            let filled = ((pos.as_secs_f64() / total.as_secs_f64()) * bar_w as f64) as usize;
+            let filled = filled.min(bar_w);
+            let mut bar = String::new();
+            for i in 0..bar_w {
+                if i < filled {
+                    bar.push('\u{e00b}'); // nf-oct-fill
+                } else {
+                    bar.push('\u{e00a}'); // nf-oct-empty
+                }
             }
+            let secs = pos.as_secs().max(0);
+            let total_secs = total.as_secs().max(0);
+            lines.push((
+                format!(
+                    "{} [{:02}:{:02} / {:02}:{:02}]",
+                    bar,
+                    secs / 60,
+                    secs % 60,
+                    total_secs / 60,
+                    total_secs % 60
+                ),
+                Style::default().fg(app.theme.color_accent()),
+            ));
         }
-        Language::En => {
-            if app.recognition.play_from_position {
-                "Play from recognized position (on)"
+    }
+
+    if let Some(err) = player.and_then(|rp| rp.error()) {
+        lines.push((
+            format!(
+                "{}: {}",
+                match app.config.language {
+                    Language::Zh => "加载失败",
+                    Language::En => "Load failed",
+                },
+                err
+            ),
+            Style::default().fg(app.theme.color_subtext()),
+        ));
+    } else if let Some((pos, _total, playing)) = player_state {
+        if pos.is_zero() {
+            lines.push((
+                match app.config.language {
+                    Language::Zh => "正在加载…",
+                    Language::En => "Loading...",
+                }
+                .to_string(),
+                Style::default().fg(app.theme.color_subtext()),
+            ));
+        } else {
+            let state_txt = if playing {
+                match app.config.language {
+                    Language::Zh => "正在播放",
+                    Language::En => "Playing",
+                }
             } else {
-                "Play from recognized position (off)"
-            }
+                match app.config.language {
+                    Language::Zh => "已暂停",
+                    Language::En => "Paused",
+                }
+            };
+            lines.push((
+                state_txt.to_string(),
+                Style::default().fg(app.theme.color_accent3()),
+            ));
         }
-    };
-    lines.push((
-        pos_txt.to_string(),
-        Style::default().fg(app.theme.color_accent3()),
-    ));
+    }
 
     lines.push((String::new(), Style::default()));
 
     let hint = match app.config.language {
-        Language::Zh => "Enter 播放   Tab/T 切换播放位置   Esc 关闭",
-        Language::En => "Enter Play   Tab/T Toggle position   Esc Close",
+        Language::Zh => "空格 播放/暂停   ←/→ 快退/快进(5s)   Esc 关闭",
+        Language::En => "Space Play/Pause   ←/→ Seek(5s)   Esc Close",
     };
     lines.push((
         hint.to_string(),
@@ -229,9 +287,3 @@ fn format_ms(ms: i64) -> String {
     let s = secs % 60;
     format!("{m:02}:{s:02}")
 }
-
-/// 供其它模块复用的识别结果行宽计算（歌词列目标宽度）。
-pub const LYRICS_COL_TARGET: u16 = 44;
-
-/// 供其它模块复用的封面宽度。
-pub const COVER_W: u16 = 8;
