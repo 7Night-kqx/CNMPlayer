@@ -15529,6 +15529,50 @@ self.audio_player.stop();
                         self.start_recognize_save_metadata().await;
                         return;
                     }
+                    // N 键：把所识别歌曲设为主播放器队列的下一首播放（toggle_next_up 标记语义）。
+                    if keybind_matches(&self.config.keybind_list_next_up, key) {
+                        if let Some(res) = self.recognition.result.clone() {
+                            // 解析封面 URL：优先复用结果页已抓到的封面；未就绪则 song_detail 兜底，
+                            // 使云端曲在主页播放时走正常后台封面抓取（否则 cover_url=None 永不加载封面）。
+                            let cover_url = if let Some(url) = self.recognize_cover.url.clone() {
+                                Some(url)
+                            } else {
+                                self.api
+                                    .song_detail(&res.song_id)
+                                    .await
+                                    .ok()
+                                    .and_then(|d| {
+                                        d.body
+                                            .pointer("/songs/0/al/picUrl")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_string)
+                                            .or_else(|| {
+                                                d.body
+                                                    .pointer("/songs/0/album/picUrl")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string)
+                                            })
+                                    })
+                            };
+                            let track = PlaybackTrack {
+                                song_id: res.song_id,
+                                title: res.song_name,
+                                artist: res.artist,
+                                album: res.album,
+                                duration_ms: res.duration_ms,
+                                cover_url,
+                                cover: None,
+                                lyrics: None,
+                                is_local: false,
+                                file_path: None,
+                                lrc_path: None,
+                                file_name: None,
+                                file_size: None,
+                            };
+                            self.toggle_next_up(track);
+                        }
+                        return;
+                    }
                     // G 键下载所识别歌曲（复用主页下载管线：预解析 URL → 确认弹窗）。
                     if keybind_matches(&self.config.keybind_download_song, key) {
                         if let Some(res) = self.recognition.result.clone() {
