@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::ResponseExt;
 
@@ -21,6 +21,12 @@ pub struct RecognitionResult {
     pub duration_ms: i64,
     /// 命中位置（毫秒）。
     pub start_ms: i64,
+    /// 歌曲音频真正开始流入采集文件的时刻（用于外部源精确对齐）。
+    pub audio_onset: Option<Instant>,
+    /// 录音开始时刻（pw-record 启动成功）。
+    pub record_started_at: Instant,
+    /// 实际用于指纹窗口的起点（秒）= onset 检测值或回退 4.0。
+    pub from_used: f32,
 }
 
 /// 探测当前活动的 Audio/Sink（state==running 优先，否则任一 Sink）。
@@ -57,12 +63,31 @@ pub fn run_recognition(
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let raw = out_dir.join("cap.raw");
 
-    capture_loopback(sink, &raw, seconds)?;
-    let fp = fingerprint(assets_dir, &raw)?;
-    match_audio(&fp)
+    let info = capture_loopback(sink, &raw, seconds)?;
+    // 指纹窗口对齐到歌曲真正起点，消除固定 `from` 带来的 ~4s 超前。
+    let from = info.onset_file_sec.unwrap_or(4.0);
+    eprintln!(
+        "[RECOGNIZE-ONSET] onset_file_sec={:?} from_used={} record_started_at={:?}",
+        info.onset_file_sec, from, info.record_started_at,
+    );
+    let fp = fingerprint(assets_dir, &raw, from)?;
+    let mut res = match_audio(&fp)?;
+    res.audio_onset =
+        info.onset_file_sec.map(|a| info.record_started_at + Duration::from_secs_f32(a));
+    res.record_started_at = info.record_started_at;
+    res.from_used = from;
+    Ok(res)
 }
 
-fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<(), String> {
+/// 采集信息。
+struct CaptureInfo {
+    /// 歌曲音频在采集文件中的起点（秒）；检测失败为 `None`。
+    onset_file_sec: Option<f32>,
+    /// 录音开始时刻（pw-record 启动成功）。
+    record_started_at: Instant,
+}
+
+fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<CaptureInfo, String> {
     let _ = std::fs::remove_file(raw);
     let mut rec = Command::new("pw-record")
         .args(["--format", "f32", "--channels", "1", "--rate", "48000"])
@@ -71,6 +96,7 @@ fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<(), String> 
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("无法启动 pw-record: {e}"))?;
+    let record_started_at = Instant::now();
 
     std::thread::sleep(Duration::from_millis(1000));
 
@@ -95,10 +121,36 @@ fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<(), String> 
     std::thread::sleep(Duration::from_secs(seconds));
     let _ = rec.kill();
     let _ = rec.wait();
-    Ok(())
+    let onset_file_sec = detect_audio_onset(raw);
+    Ok(CaptureInfo { onset_file_sec, record_started_at })
 }
 
-fn fingerprint(assets_dir: &Path, raw: &Path) -> Result<String, String> {
+/// 在 f32 mono 48kHz 采集文件中定位歌曲起点：首个超过阈值且持续 ~50ms 的样本。
+fn detect_audio_onset(raw: &Path) -> Option<f32> {
+    let bytes = std::fs::read(raw).ok()?;
+    if bytes.len() < 4 {
+        return None;
+    }
+    let samples: &[f32] =
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4) };
+    const SAMPLE_RATE: f32 = 48000.0;
+    const THRESHOLD: f32 = 0.01;
+    let hold_frames = (SAMPLE_RATE as usize * 50) / 1000; // 50ms 持续判定
+    let mut run = 0usize;
+    for (idx, s) in samples.iter().enumerate() {
+        if s.abs() >= THRESHOLD {
+            run += 1;
+            if run >= hold_frames {
+                return Some((idx - run + 1) as f32 / SAMPLE_RATE);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+fn fingerprint(assets_dir: &Path, raw: &Path, from: f32) -> Result<String, String> {
     let fp_cjs = assets_dir.join("fp.cjs");
     if !fp_cjs.is_file() {
         return Err("识别资源缺失（assets/recognize）".to_string());
@@ -111,7 +163,8 @@ fn fingerprint(assets_dir: &Path, raw: &Path) -> Result<String, String> {
             let out = Command::new("node")
                 .arg(&fp_cjs)
                 .arg(&raw)
-                .args(["4", "6"])
+                .arg(from.to_string())
+                .arg("6")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -177,6 +230,12 @@ fn match_audio(fp: &str) -> Result<RecognitionResult, String> {
         .and_then(|a| a.first())
         .ok_or_else(|| "未识别到歌曲".to_string())?;
     let song = &first["song"];
+    let duration_ms = song["duration"].as_i64().unwrap_or(0);
+    let start_ms = first["startTime"].as_i64().unwrap_or(0);
+    // 坏匹配防护：命中位置超出歌曲范围则判识别失败，避免弹窗卡在歌尾。
+    if duration_ms > 0 && (start_ms < 0 || start_ms > duration_ms) {
+        return Err("匹配位置超出歌曲范围".to_string());
+    }
     Ok(RecognitionResult {
         song_name: song["name"].as_str().unwrap_or("未知").to_string(),
         artist: song["artists"]
@@ -187,7 +246,10 @@ fn match_audio(fp: &str) -> Result<RecognitionResult, String> {
             .to_string(),
         album: song["album"]["name"].as_str().unwrap_or("").to_string(),
         song_id: song["id"].as_i64().map(|i| i.to_string()).unwrap_or_default(),
-        duration_ms: song["duration"].as_i64().unwrap_or(0),
-        start_ms: first["startTime"].as_i64().unwrap_or(0),
+        duration_ms,
+        start_ms,
+        audio_onset: None,
+        record_started_at: Instant::now(),
+        from_used: 4.0,
     })
 }

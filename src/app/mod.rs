@@ -320,6 +320,12 @@ pub struct RecognitionOutcome {
     pub song_id: String,
     pub duration_ms: i64,
     pub start_ms: i64,
+    /// 歌曲音频开始流入采集文件的时刻（外部源精确对齐用）。
+    pub audio_onset: Option<Instant>,
+    /// 录音开始时刻（pw-record 启动成功）。
+    pub record_started_at: Instant,
+    /// 实际用于指纹窗口的起点（秒）= onset 检测值或回退 4.0。
+    pub from_used: f32,
 }
 
 /// 识别弹窗一次性抓取结果（歌词 + 封面 URL）。
@@ -15243,11 +15249,36 @@ self.audio_player.stop();
                                     self.audio_player.position().as_millis() as i64 - res.start_ms,
                                     is_self,
                                 );
-                                // 开播基准：自识别对主播放器（同曲同步），外部源对命中位置。
-                                let base_ms = if is_self {
-                                    self.recognition_capture_main_pos
+                                // 开播基准/锚点：自识别对主播放器（采集起点位置+采集时刻），
+                                // 外部源对「外部源在采集起点的真实位置 P0 + 采集时刻」。
+                                // P0 = start_ms − Δ − from_used，其中 Δ = 录音开始−采集开始，
+                                // 使 seek_start = P0 + (解码−采集开始) = 外部源在解码时刻的真实位置，
+                                // 对 onset 检测成功/失败均成立。
+                                let (anchor, base_ms) = if is_self {
+                                    (
+                                        self.recognition_capture_started,
+                                        self.recognition_capture_main_pos,
+                                    )
                                 } else {
-                                    res.start_ms.max(0) as u64
+                                    let delta_ms = self
+                                        .recognition_capture_started
+                                        .map(|cs| {
+                                            res.record_started_at
+                                                .saturating_duration_since(cs)
+                                                .as_millis() as i64
+                                        })
+                                        .unwrap_or(0);
+                                    let correction_ms =
+                                        delta_ms + (res.from_used * 1000.0) as i64;
+                                    let base = (res.start_ms - correction_ms).max(0) as u64;
+                                    eprintln!(
+                                        "[RECOGNIZE-BASE] start_ms={} delta_ms={} from_used={} base_ms={}",
+                                        res.start_ms,
+                                        delta_ms,
+                                        res.from_used,
+                                        base,
+                                    );
+                                    (self.recognition_capture_started, base)
                                 };
                                 self.recognition.phase = RecognitionPhase::Result;
                                 self.recognition.result = Some(res.clone());
@@ -15261,11 +15292,7 @@ self.audio_player.stop();
                                 self.recognize_player
                                     .as_mut()
                                     .expect("recognize player just created")
-                                    .play(
-                                        &res,
-                                        self.recognition_capture_started,
-                                        base_ms,
-                                    );
+                                    .play(&res, anchor, base_ms);
                                 self.start_recognize_lyrics_fetch(res.song_id.clone());
                             }
                             Err(e) => {
@@ -15431,6 +15458,9 @@ self.audio_player.stop();
                         song_id: r.song_id,
                         duration_ms: r.duration_ms,
                         start_ms: r.start_ms,
+                        audio_onset: r.audio_onset,
+                        record_started_at: r.record_started_at,
+                        from_used: r.from_used,
                     }),
                     Ok(Err(e)) => Err(e),
                     Err(e) => Err(format!("识别任务异常: {e}")),

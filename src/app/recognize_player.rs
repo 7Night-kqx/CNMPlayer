@@ -187,9 +187,9 @@ impl RecognizePlayer {
 
     /// 开始播放识别结果，从命中位置（`start_ms`）继续。
     ///
-    /// 计时器模式：`capture_started` 为采集开始时刻（锚点），`base_ms` 为开播基准
-    /// （自识别=采集开始时主播放器位置，外部源=命中位置 `start_ms`），开播节点 =
-    /// `base_ms + elapsed(采集开始→解码就绪的耗时)`。
+    /// 计时器模式：`anchor` 为锚点（自识别=采集开始时刻，外部源=歌曲真正开始流入时刻），
+    /// `base_ms` 为开播基准（自识别=采集开始时主播放器位置，外部源=命中位置 `start_ms`），
+    /// 开播节点 = `base_ms + elapsed(锚点→解码就绪的耗时)`。
     pub fn play(
         &mut self,
         outcome: &RecognitionOutcome,
