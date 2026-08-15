@@ -5,6 +5,7 @@
 //! 暂停、快退/快进。流式"从指定位置开始播放"复用主播放器同款机制
 //! （Range 偏移 / 无损 seektable / `skip_duration` 兜底）。
 
+use std::io::Seek;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -48,6 +49,13 @@ pub struct RecognizePlayer {
     /// 下次重启是否为"初始播放"：若是，则整首缓冲完成后再从命中位置精确
     /// 跳转（消除 VBR 字节偏移导致的音频/歌词错位）；手动 seek 置 false。
     full_buffer_next: bool,
+    /// 采集开始时刻（锚点），用于计时器补偿：开播节点 =
+    /// `recognition_base_ms + elapsed(采集开始→解码就绪的耗时)`；手动 seek 置 None。
+    recognition_anchor: Option<Instant>,
+    /// 采集开始时主播放器位置（毫秒），作开播基准；配合 anchor 纯计时器补偿。
+    recognition_base_ms: u64,
+    /// 采集开始时刻，供挂载点诊断计算主播放器理论位置。
+    recognition_capture_started: Option<Instant>,
 }
 
 /// 包装解码器：累计已解码采样数，把"解码到哪了"写入共享时钟。
@@ -150,6 +158,9 @@ impl RecognizePlayer {
             error: None,
             position_clock: Arc::new(AtomicU64::new(0)),
             full_buffer_next: false,
+            recognition_anchor: None,
+            recognition_base_ms: 0,
+            recognition_capture_started: None,
         }
     }
 
@@ -175,10 +186,22 @@ impl RecognizePlayer {
     }
 
     /// 开始播放识别结果，从命中位置（`start_ms`）继续。
-    pub fn play(&mut self, outcome: &RecognitionOutcome) {
+    ///
+    /// 计时器模式：`capture_started` 为采集开始时刻（锚点），`base_ms` 为开播基准
+    /// （自识别=采集开始时主播放器位置，外部源=命中位置 `start_ms`），开播节点 =
+    /// `base_ms + elapsed(采集开始→解码就绪的耗时)`。
+    pub fn play(
+        &mut self,
+        outcome: &RecognitionOutcome,
+        capture_started: Option<Instant>,
+        base_ms: u64,
+    ) {
         self.track = Some(outcome.clone());
         self.error = None;
         self.full_buffer_next = true;
+        self.recognition_anchor = Some(capture_started.unwrap_or_else(Instant::now));
+        self.recognition_base_ms = base_ms;
+        self.recognition_capture_started = capture_started;
         let total = self.total_duration();
         let start_ms = outcome.start_ms.clamp(0, total.as_millis() as i64);
         let start = Duration::from_millis(start_ms as u64).min(total);
@@ -202,6 +225,7 @@ impl RecognizePlayer {
         }
         let target = Duration::from_secs_f64((ratio as f64 * total.as_secs_f64()).clamp(0.0, total.as_secs_f64()));
         self.full_buffer_next = false;
+        self.recognition_anchor = None;
         self.pending_target = Some(target);
     }
 
@@ -212,6 +236,7 @@ impl RecognizePlayer {
         let target = (current + delta_secs).max(0) as u64;
         let target = Duration::from_secs(target).min(total);
         self.full_buffer_next = false;
+        self.recognition_anchor = None;
         self.pending_target = Some(target);
     }
 
@@ -238,6 +263,18 @@ impl RecognizePlayer {
                         pkg.seek_start,
                     );
                     pkg.decoder = Box::new(wrapped);
+                    if let Some(ts) = self.recognition_capture_started {
+                        let elapsed = ts.elapsed().as_millis() as u64;
+                        let main_est = self.recognition_base_ms + elapsed;
+                        let seek_ms = pkg.seek_start.as_millis() as u64;
+                        eprintln!(
+                            "[RECOGNIZE-ATTACH] elapsed_at_attach_ms={} main_est_ms={} seek_start_ms={} residual_ms={}",
+                            elapsed,
+                            main_est,
+                            seek_ms,
+                            main_est as i64 - seek_ms as i64,
+                        );
+                    }
                     if let Err(err) = self.player.attach_streaming_decoder(pkg) {
                         self.error = Some(err.to_string());
                     }
@@ -273,6 +310,9 @@ impl RecognizePlayer {
         // 消费初始播放标记：整首缓冲后再从命中位置精确跳转。
         let full_buffer = self.full_buffer_next;
         self.full_buffer_next = false;
+        // 采集开始锚点 + 采集起点主位置基准：开播节点 = 基准 + elapsed。
+        let anchor = self.recognition_anchor.take();
+        let base_ms = self.recognition_base_ms;
         let total = self.total_duration();
         if total.is_zero() {
             return;
@@ -299,15 +339,12 @@ impl RecognizePlayer {
                 let lossless = matches!(result.format_type.as_str(), "flac" | "ape" | "wav");
                 // 初始播放：整首下载（offset=0）后从命中位置精确跳转，规避
                 // mp3 VBR 字节偏移错位；手动 seek 维持原字节偏移快速定位。
-                let (start_offset, force_decoder_skip) = if full_buffer {
-                    (0u64, Some(target))
+                let start_offset = if full_buffer {
+                    0u64
                 } else if !lossless && result.size > 0 {
-                    (
-                        (result.size as f64 * ratio as f64).round() as u64,
-                        None,
-                    )
+                    (result.size as f64 * ratio as f64).round() as u64
                 } else {
-                    (0u64, lossless.then_some(target))
+                    0
                 };
 
                 let (stream_http, stream_url) =
@@ -328,21 +365,53 @@ impl RecognizePlayer {
                 .await
                 .map_err(|e| e.to_string())?;
 
-                // 初始播放：等整首下载完成再解码，保证解码位置精确等于 start_ms。
+                // 初始播放：等整首下载完成再解码，保证解码位置精确等于目标。
+                let mut seek_start = target;
                 if full_buffer {
                     download
                         .wait_for_completion()
                         .await
                         .map_err(|e| e.to_string())?;
                 }
+                // 计时器补偿：开播节点 = 采集起点主位置 + 锚点→此刻的耗时。
+                if let Some(a) = anchor {
+                    seek_start = (Duration::from_millis(base_ms) + a.elapsed()).min(total);
+                }
+                eprintln!(
+                    "[RECOGNIZE-SEEK] format={} full_buffer={} target={:?} elapsed_ms={} seek_start={:?} total={:?}",
+                    result.format_type,
+                    full_buffer,
+                    target,
+                    anchor.map(|a| a.elapsed().as_millis()).unwrap_or(0),
+                    seek_start,
+                    total,
+                );
+                // 有损（mp3）整首缓冲首次播放走字节偏移快跳：把下载文件 Seek 到
+                // 目标字节处解码，避免 symphonia Accurate seek 从开头前向解码
+                // 造成的 5-7s 延迟。VBR 字节↔时间映射近似，歌词有小的恒定偏移。
+                let use_byte_offset = full_buffer && !lossless && result.size > 0;
+                let force_decoder_skip = if use_byte_offset {
+                    None
+                } else if full_buffer {
+                    Some(seek_start)
+                } else {
+                    lossless.then_some(target)
+                };
 
-                let reader = download.reader().map_err(|e| e.to_string())?;
+                let mut reader = download.reader().map_err(|e| e.to_string())?;
+                if use_byte_offset {
+                    let ratio = (seek_start.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 0.999);
+                    let target_byte = (result.size as f64 * ratio as f64).round() as u64;
+                    reader
+                        .seek(std::io::SeekFrom::Start(target_byte))
+                        .map_err(|e| e.to_string())?;
+                }
 
                 AudioPlayer::build_streaming_restart(
                     reader,
                     progress_rx,
                     song_id,
-                    target,
+                    seek_start,
                     total,
                     force_decoder_skip,
                     fingerprint,

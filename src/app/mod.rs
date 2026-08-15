@@ -3969,6 +3969,12 @@ pub liked_song_ids: HashSet<String>,
     pub recognition: RecognitionState,
     #[cfg(feature = "recognize")]
     recognition_rx: Option<Receiver<Result<RecognitionOutcome, String>>>,
+    /// 采集开始时刻（锚点），识别播放器计时器补偿用。
+    #[cfg(feature = "recognize")]
+    recognition_capture_started: Option<Instant>,
+    /// 采集开始时主播放器位置（毫秒），作识别播放器开播基准。
+    #[cfg(feature = "recognize")]
+    recognition_capture_main_pos: u64,
     /// 识别结果弹窗的独立播放器（懒创建，随识别成功建立、关闭弹窗销毁）。
     pub recognize_player: Option<RecognizePlayer>,
     /// 识别结果弹窗歌词（随识别曲目异步抓取）。
@@ -4294,6 +4300,10 @@ cloud_song_ids: HashSet::new(),
             recognition: RecognitionState::default(),
             #[cfg(feature = "recognize")]
             recognition_rx: None,
+            #[cfg(feature = "recognize")]
+            recognition_capture_started: None,
+            #[cfg(feature = "recognize")]
+            recognition_capture_main_pos: 0,
             recognize_player: None,
             recognize_lyrics: Vec::new(),
             recognize_lyrics_loading: false,
@@ -15181,6 +15191,31 @@ self.audio_player.stop();
         }
     }
 
+    /// 识别结果是否正是主播放器当前在放的那首歌（自识别）。
+    /// 在线曲直接比 song_id；本地曲经匹配缓存判等。
+    #[cfg(feature = "recognize")]
+    fn recognition_is_self(&self, res: &crate::app::RecognitionOutcome) -> bool {
+        let Some(now) = self.now_playing.as_ref() else {
+            return false;
+        };
+        if !now.is_local {
+            return now.song_id == res.song_id;
+        }
+        let Some(path) = now.file_path.as_ref() else {
+            return false;
+        };
+        let Some(track) = self
+            .local_library
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.file_path == *path)
+        else {
+            return false;
+        };
+        self.local_track_matched_song_id(track).as_deref() == Some(res.song_id.as_str())
+    }
+
     fn tick_recognize(&mut self) {
         #[cfg(feature = "recognize")]
         {
@@ -15200,6 +15235,20 @@ self.audio_player.stop();
                                     res.artist,
                                     self.cloud_song_ids.contains(&res.song_id)
                                 );
+                                let is_self = self.recognition_is_self(&res);
+                                eprintln!(
+                                    "[RECOGNIZE-NODE] main_at_result={}ms matched_start_ms={}ms diff={}ms is_self={}",
+                                    self.audio_player.position().as_millis(),
+                                    res.start_ms,
+                                    self.audio_player.position().as_millis() as i64 - res.start_ms,
+                                    is_self,
+                                );
+                                // 开播基准：自识别对主播放器（同曲同步），外部源对命中位置。
+                                let base_ms = if is_self {
+                                    self.recognition_capture_main_pos
+                                } else {
+                                    res.start_ms.max(0) as u64
+                                };
                                 self.recognition.phase = RecognitionPhase::Result;
                                 self.recognition.result = Some(res.clone());
                                 // 识别成功即用独立播放器自动播放，从命中位置继续。
@@ -15212,7 +15261,11 @@ self.audio_player.stop();
                                 self.recognize_player
                                     .as_mut()
                                     .expect("recognize player just created")
-                                    .play(&res);
+                                    .play(
+                                        &res,
+                                        self.recognition_capture_started,
+                                        base_ms,
+                                    );
                                 self.start_recognize_lyrics_fetch(res.song_id.clone());
                             }
                             Err(e) => {
@@ -15333,6 +15386,16 @@ self.audio_player.stop();
                 return;
             }
             // 新识别会话开始：丢弃上一轮弹窗播放器。
+            self.recognition_capture_main_pos = self.audio_player.position().as_millis() as u64;
+            self.recognition_capture_started = Some(Instant::now());
+            eprintln!(
+                "[RECOGNIZE-START] main_at_capture_start={}ms song={}",
+                self.audio_player.position().as_millis(),
+                self.now_playing
+                    .as_ref()
+                    .map(|t| t.song_id.as_str())
+                    .unwrap_or(""),
+            );
             self.recognize_player = None;
             self.recognize_drag_progress_ratio = None;
             self.recognize_drag_last_seek_at = None;
