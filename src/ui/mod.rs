@@ -145,7 +145,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         crate::ui::save_metadata::draw_save_metadata_overlay(frame, app);
     }
 
-    if app.recognition.active() {
+    if app.recognition.active()
+        && app.track_detail.is_none()
+        && app.download_confirm.is_none()
+        && !app.cloud_upload_panel.is_visible()
+    {
         crate::ui::recognize::draw_recognize_overlay(frame, app);
     }
 

@@ -4796,7 +4796,10 @@ cover_cache_dir,
             return;
         }
 
-        if self.recognition.active() {
+        if self.recognition.active()
+            && self.download_confirm.is_none()
+            && !self.cloud_upload_panel.is_fully_open()
+        {
             self.handle_recognize_key(key).await;
             return;
         }
@@ -15201,6 +15204,11 @@ self.audio_player.stop();
     /// 在线曲直接比 song_id；本地曲经匹配缓存判等。
     #[cfg(feature = "recognize")]
     fn recognition_is_self(&self, res: &crate::app::RecognitionOutcome) -> bool {
+        // 只有主播放器确实在放（是声源）才算自识别；暂停/停止时听到的音频是外部源，
+        // 应走 start_ms 推出的 P0 基准，否则会锚到主播放器冻结的位置导致弹窗恒落同一点。
+        if self.audio_player.state() != AudioPlayerState::Playing {
+            return false;
+        }
         let Some(now) = self.now_playing.as_ref() else {
             return false;
         };
@@ -15493,16 +15501,6 @@ self.audio_player.stop();
                         rp.toggle_play_pause();
                     }
                 }
-                KeyCode::Left => {
-                    if let Some(rp) = self.recognize_player.as_mut() {
-                        rp.seek_by(-recognize_player::RECOGNIZE_SEEK_STEP);
-                    }
-                }
-                KeyCode::Right => {
-                    if let Some(rp) = self.recognize_player.as_mut() {
-                        rp.seek_by(recognize_player::RECOGNIZE_SEEK_STEP);
-                    }
-                }
                 KeyCode::Char('l') | KeyCode::Char('L') => {
                     if let Some(res) = &self.recognition.result {
                         let song_id = res.song_id.clone();
@@ -15521,7 +15519,43 @@ self.audio_player.stop();
                     self.recognition.phase = RecognitionPhase::Idle;
                     self.recognition.result = None;
                 }
-                _ => {}
+                _ => {
+                    // G 键下载所识别歌曲（复用主页下载管线：预解析 URL → 确认弹窗）。
+                    if keybind_matches(&self.config.keybind_download_song, key) {
+                        if let Some(res) = self.recognition.result.clone() {
+                            self.prepare_song_download(
+                                &res.song_id,
+                                &res.song_name,
+                                &res.artist,
+                                res.duration_ms,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    // I 键打开所识别歌曲的详情页（复用主页 open_track_detail），
+                    // 不打断结果页歌曲的播放；详情页 Esc 关闭后返回结果页。
+                    if keybind_matches(&self.config.keybind_open_track_detail, key) {
+                        if let Some(res) = self.recognition.result.clone() {
+                            let track = PlaybackTrack {
+                                song_id: res.song_id,
+                                title: res.song_name,
+                                artist: res.artist,
+                                album: res.album,
+                                duration_ms: res.duration_ms,
+                                cover_url: None,
+                                cover: None,
+                                lyrics: None,
+                                is_local: false,
+                                file_path: None,
+                                lrc_path: None,
+                                file_name: None,
+                                file_size: None,
+                            };
+                            self.open_track_detail(track).await;
+                        }
+                    }
+                }
             },
             RecognitionPhase::Error => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {

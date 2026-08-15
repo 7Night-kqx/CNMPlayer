@@ -510,9 +510,15 @@ fn build_result(app: &mut App, inner_w: u16) -> RecognizeDialog {
         )));
     }
 
+    let detail_key = &app.config.keybind_open_track_detail;
+    let download_key = &app.config.keybind_download_song;
     let hint = match app.config.language {
-        Language::Zh => "空格 播放/暂停   ←/→ 快退/快进(5s)   L 收藏/取消收藏   拖动/点击 进度条跳转   Esc 关闭",
-        Language::En => "Space Play/Pause   ←/→ Seek(5s)   L Like/Unlike   Drag/Click Seek   Esc Close",
+        Language::Zh => format!(
+            "空格 播放/暂停   L 收藏/取消收藏   {download_key} 下载   {detail_key} 详情   Esc 关闭"
+        ),
+        Language::En => format!(
+            "Space Play/Pause   L Like/Unlike   {download_key} Download   {detail_key} Detail   Esc Close"
+        ),
     };
     controls.push(Line::from(Span::styled(
         hint,

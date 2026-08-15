@@ -5,7 +5,6 @@
 //! 暂停、快退/快进。流式"从指定位置开始播放"复用主播放器同款机制
 //! （Range 偏移 / 无损 seektable / `skip_duration` 兜底）。
 
-use std::io::Seek;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -24,9 +23,6 @@ use crate::app::streaming::StreamingDownload;
 use crate::app::build_stream_client;
 use crate::app::RecognitionOutcome;
 use crate::data::config::Config;
-
-/// 弹窗播放器快退/快进的步长（秒）。
-pub const RECOGNIZE_SEEK_STEP: i64 = 5;
 
 /// 独立播放器：一个识别结果对应一个播放器，随弹窗生命周期创建/销毁。
 pub struct RecognizePlayer {
@@ -229,17 +225,6 @@ impl RecognizePlayer {
         self.pending_target = Some(target);
     }
 
-    /// 相对当前位置快退/快进（秒，正数前进、负数后退）。
-    pub fn seek_by(&mut self, delta_secs: i64) {
-        let total = self.total_duration();
-        let current = self.position().as_secs() as i64;
-        let target = (current + delta_secs).max(0) as u64;
-        let target = Duration::from_secs(target).min(total);
-        self.full_buffer_next = false;
-        self.recognition_anchor = None;
-        self.pending_target = Some(target);
-    }
-
     /// 主循环每帧调用：排空流重启结果 + 发起待开始/待跳转。
     pub async fn tick(&mut self) {
         // 排空一个已完成的重启结果。
@@ -386,26 +371,15 @@ impl RecognizePlayer {
                     seek_start,
                     total,
                 );
-                // 有损（mp3）整首缓冲首次播放走字节偏移快跳：把下载文件 Seek 到
-                // 目标字节处解码，避免 symphonia Accurate seek 从开头前向解码
-                // 造成的 5-7s 延迟。VBR 字节↔时间映射近似，歌词有小的恒定偏移。
-                let use_byte_offset = full_buffer && !lossless && result.size > 0;
-                let force_decoder_skip = if use_byte_offset {
-                    None
-                } else if full_buffer {
+                // 初始播放：整首缓冲完成后从命中位置精确解码跳跃（try_seek →
+                // skip_duration 兜底），避免 mp3 VBR 字节偏移导致的音频/歌词错位。
+                let force_decoder_skip = if full_buffer {
                     Some(seek_start)
                 } else {
                     lossless.then_some(target)
                 };
 
                 let mut reader = download.reader().map_err(|e| e.to_string())?;
-                if use_byte_offset {
-                    let ratio = (seek_start.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 0.999);
-                    let target_byte = (result.size as f64 * ratio as f64).round() as u64;
-                    reader
-                        .seek(std::io::SeekFrom::Start(target_byte))
-                        .map_err(|e| e.to_string())?;
-                }
 
                 AudioPlayer::build_streaming_restart(
                     reader,
