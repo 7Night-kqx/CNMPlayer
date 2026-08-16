@@ -1,5 +1,5 @@
 use crate::app::state::LyricLine;
-use crate::app::{App, HitRect, RecognitionPhase};
+use crate::app::{format_duration, App, HitRect, RecognitionPhase};
 use crate::data::config::Language;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
@@ -202,6 +202,117 @@ pub fn draw_recognize_overlay(frame: &mut Frame, app: &mut App) {
             }
         }
     }
+
+    if app.recognition.cloud_rewrite.is_some() {
+        draw_cloud_rewrite_confirm(frame, app);
+    }
+}
+
+/// 网盘改写横向比较确认框：左列原网盘音乐，右列识别歌曲，Enter 确认 / Esc 取消。
+fn draw_cloud_rewrite_confirm(frame: &mut Frame, app: &mut App) {
+    let Some(confirm) = app.recognition.cloud_rewrite.clone() else {
+        return;
+    };
+    let Some(res) = app.recognition.result.clone() else {
+        return;
+    };
+
+    let full = frame.area();
+    let width: u16 = 72.min(full.width.saturating_sub(2));
+    let height: u16 = 13.min(full.height.saturating_sub(2));
+    let v = Layout::default()
+        .direction(ratatui::layout::Direction::Vertical)
+        .constraints([
+            Constraint::Length((full.height.saturating_sub(height)) / 2),
+            Constraint::Length(height),
+            Constraint::Min(0),
+        ])
+        .split(full);
+    let area = Rect {
+        x: v[1].x + (v[1].width.saturating_sub(width)) / 2,
+        y: v[1].y,
+        width,
+        height: v[1].height,
+    };
+
+    frame.render_widget(Clear, area);
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_set(crate::ui::borders::SOLID_BORDER)
+            .title(Line::from(Span::styled(
+                app.lang_text(
+                    " 改写网盘音乐数据 ",
+                    " Rewrite Cloud Disk Data ",
+                ),
+                Style::default().fg(app.theme.color_accent()),
+            )))
+            .style(Style::default().bg(app.theme.color_surface())),
+        area,
+    );
+
+    let inner = area.inner(Margin { horizontal: 2, vertical: 1 });
+
+    let mut rows: Vec<Line> = Vec::new();
+    let header_style = Style::default().fg(app.theme.color_accent3());
+    let file_style = Style::default().fg(app.theme.color_subtext());
+    let matched_style = Style::default().fg(app.theme.color_accent2());
+
+    rows.push(Line::from(vec![
+        Span::styled(format!("{:<10}", app.lang_text("字段", "Field")), header_style),
+        Span::styled(
+            format!("{:<22}", app.lang_text("原网盘音乐", "Current Cloud")),
+            header_style,
+        ),
+        Span::raw(" "),
+        Span::styled(app.lang_text("识别歌曲", "Recognized"), header_style),
+    ]));
+
+    macro_rules! cmp_row {
+        ($label:expr, $cloud:expr, $rec:expr) => {{
+            let changed = $cloud != $rec;
+            let cw = UnicodeWidthStr::width($cloud.as_str());
+            rows.push(Line::from(vec![
+                Span::raw(format!("{:<10}", $label)),
+                Span::styled(
+                    format!("{}{}", $cloud, " ".repeat(22usize.saturating_sub(cw))),
+                    file_style,
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    $rec,
+                    if changed { matched_style } else { file_style },
+                ),
+            ]));
+        }};
+    }
+
+    cmp_row!("Title", confirm.cloud_title, res.song_name);
+    cmp_row!("Artist", confirm.cloud_artist, res.artist);
+    cmp_row!("Album", confirm.cloud_album, res.album);
+    cmp_row!("ID", confirm.cloud_song_id, res.song_id);
+    cmp_row!(
+        app.lang_text("时长", "Duration"),
+        format_duration(confirm.cloud_duration_ms),
+        format_duration(res.duration_ms)
+    );
+
+    frame.render_widget(Paragraph::new(rows), inner);
+
+    let hint = app.lang_text("  Enter 确认   Esc 取消  ", "  Enter confirm   Esc cancel  ");
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            hint,
+            Style::default().fg(app.theme.color_subtext()),
+        ))),
+        Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(1),
+            width: inner.width,
+            height: 1,
+        },
+    );
 }
 
 /// 歌词区 Paragraph：两行（当前激活行 + 下一行），水平+垂直居中，随播放进度自动滚动。
@@ -514,12 +625,13 @@ fn build_result(app: &mut App, inner_w: u16) -> RecognizeDialog {
     let download_key = &app.config.keybind_download_song;
     let save_key = &app.config.keybind_save_metadata_focused;
     let next_key = &app.config.keybind_list_next_up;
+    let cloud_key = &app.config.keybind_cloud_song_match;
     let hint = match app.config.language {
         Language::Zh => format!(
-            "空格 播放/暂停   L 收藏/取消收藏   {next_key} 下一首   {download_key} 下载   {save_key} 写入元数据   {detail_key} 详情   Esc 关闭"
+            "空格 播放/暂停   L 收藏/取消收藏   {next_key} 下一首   {download_key} 下载   {save_key} 写入元数据   {detail_key} 详情   {cloud_key} 云盘改数据   Esc 关闭"
         ),
         Language::En => format!(
-            "Space Play/Pause   L Like/Unlike   {next_key} Next   {download_key} Download   {save_key} Save Metadata   {detail_key} Detail   Esc Close"
+            "Space Play/Pause   L Like/Unlike   {next_key} Next   {download_key} Download   {save_key} Save Metadata   {detail_key} Detail   {cloud_key} Cloud Match   Esc Close"
         ),
     };
     controls.push(Line::from(Span::styled(

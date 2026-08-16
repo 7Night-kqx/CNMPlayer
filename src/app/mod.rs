@@ -334,12 +334,23 @@ struct RecognizeFetchResult {
     cover_url: Option<String>,
 }
 
+/// 识别结果页「改写网盘音乐数据」确认框快照：当前网盘曲目数据 + 目标（识别歌曲）。
+#[derive(Debug, Clone)]
+pub struct RecognizeCloudRewriteConfirm {
+    pub cloud_song_id: String,
+    pub cloud_title: String,
+    pub cloud_artist: String,
+    pub cloud_album: String,
+    pub cloud_duration_ms: i64,
+}
+
 /// 听歌识曲 UI 状态。
 #[derive(Debug, Clone, Default)]
 pub struct RecognitionState {
     pub phase: RecognitionPhase,
     pub result: Option<RecognitionOutcome>,
     pub error: Option<String>,
+    pub cloud_rewrite: Option<RecognizeCloudRewriteConfirm>,
 }
 
 impl RecognitionState {
@@ -15543,7 +15554,17 @@ self.audio_player.stop();
                     }
                 }
             }
-            RecognitionPhase::Result => match key.code {
+            RecognitionPhase::Result => {
+                // 云盘改写确认框弹出期间，仅响应 Enter/Esc。
+                if self.recognition.cloud_rewrite.is_some() {
+                    match key.code {
+                        KeyCode::Enter => self.confirm_recognize_cloud_rewrite().await,
+                        KeyCode::Esc => self.recognition.cloud_rewrite = None,
+                        _ => {}
+                    }
+                    return;
+                }
+                match key.code {
                 KeyCode::Char(' ') => {
                     if let Some(rp) = self.recognize_player.as_mut() {
                         rp.toggle_play_pause();
@@ -15653,6 +15674,35 @@ self.audio_player.stop();
                             self.open_track_detail(track).await;
                         }
                     }
+                    // U 键：主页正播放网盘音乐时，把该网盘曲目数据改写为识别到的歌曲数据
+                    // （弹横向比较确认框，Enter 应用 / Esc 取消）。
+                    if keybind_matches(&self.config.keybind_cloud_song_match, key) {
+                        let Some(now) = self.now_playing.clone() else {
+                            self.set_toast(self.lang_text(
+                                "当前无播放，无法改写网盘数据",
+                                "Nothing playing to rewrite cloud data",
+                            ));
+                            return;
+                        };
+                        if !self.cloud_song_ids.contains(&now.song_id) {
+                            self.set_toast(self.lang_text(
+                                "当前播放不是网盘音乐",
+                                "Currently playing is not a cloud disk track",
+                            ));
+                            return;
+                        }
+                        if self.recognition.result.is_some() {
+                            self.recognition.cloud_rewrite = Some(RecognizeCloudRewriteConfirm {
+                                cloud_song_id: now.song_id,
+                                cloud_title: now.title,
+                                cloud_artist: now.artist,
+                                cloud_album: now.album,
+                                cloud_duration_ms: now.duration_ms,
+                            });
+                        }
+                        return;
+                    }
+                }
                 }
             },
             RecognitionPhase::Error => {
@@ -15662,6 +15712,63 @@ self.audio_player.stop();
                 }
             }
             RecognitionPhase::Idle => {}
+        }
+    }
+
+    /// 应用识别结果页 U 键的网盘改写：把当前网盘曲目的在线数据改写为识别到的歌曲数据。
+    async fn confirm_recognize_cloud_rewrite(&mut self) {
+        let Some(confirm) = self.recognition.cloud_rewrite.clone() else {
+            return;
+        };
+        let Some(res) = self.recognition.result.clone() else {
+            self.recognition.cloud_rewrite = None;
+            return;
+        };
+        let uid = match self.resolve_current_user_id().await {
+            Ok(uid) => uid,
+            Err(err) => {
+                self.set_toast(format!(
+                    "{}: {}",
+                    self.lang_text("获取用户失败", "Failed to get user"),
+                    err
+                ));
+                return;
+            }
+        };
+        match self
+            .api
+            .cloud_match(&uid, &confirm.cloud_song_id, &res.song_id)
+            .await
+        {
+            Ok(resp) if response_code(&resp) == 200 => {
+                self.apply_cloud_match_to_local_item(
+                    &confirm.cloud_song_id,
+                    &res.song_name,
+                    &res.artist,
+                    Some(res.album.as_str()),
+                );
+                self.start_cloud_disk_fetch(true);
+                self.set_toast(format!(
+                    "{} {} - {}",
+                    self.lang_text("已匹配", "Matched"),
+                    res.song_name,
+                    res.artist
+                ));
+                self.recognition.cloud_rewrite = None;
+            }
+            Ok(resp) => {
+                let code = response_code(&resp);
+                let msg = response_message(&resp);
+                self.set_toast(format!(
+                    "{} ({}): {}",
+                    self.lang_text("匹配失败", "Match failed"),
+                    code,
+                    msg
+                ));
+            }
+            Err(err) => {
+                self.set_toast(format!("匹配失败: {err}"));
+            }
         }
     }
 
