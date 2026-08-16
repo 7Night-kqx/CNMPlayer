@@ -422,6 +422,12 @@ pub fn render_track_detail_modal(
             Span::styled(format!("{:02}:{:02}", mm, ss), value_style),
         ]));
     }
+    if !view.track.song_id.is_empty() {
+        meta_lines.push(Line::from(vec![
+            Span::styled(format!("{}: ", lang_text(params.lang, "ID", "ID")), label_style),
+            Span::styled(view.track.song_id.clone(), value_style),
+        ]));
+    }
 
     let display_name = if params.is_local {
         view.track
