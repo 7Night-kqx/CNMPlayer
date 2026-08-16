@@ -97,7 +97,7 @@ impl AudioPlayer {
             current_url_fingerprint: None,
             current_download: None,
             current_stream_lossless: false,
-            app_volume: 1.0,
+            app_volume: config.app_volume.clamp(0.0, 1.0),
         };
 
         if let Err(err) = player.ensure_output_device_sink() {

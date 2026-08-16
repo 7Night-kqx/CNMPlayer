@@ -351,6 +351,9 @@ pub struct Config {
     #[serde(default = "default_eq_bands_db")]
     pub eq_bands_db: [f32; crate::app::state::EQ_BANDS],
 
+    #[serde(default = "default_app_volume")]
+    pub app_volume: f32,
+
     #[serde(default)]
     pub transparent_background: bool,
 
@@ -1102,6 +1105,10 @@ fn default_write_metadata_after_download() -> WriteMetadataMode {
     WriteMetadataMode::Auto
 }
 
+fn default_app_volume() -> f32 {
+    1.0
+}
+
 fn default_download_action() -> DownloadAction {
     DownloadAction::DownloadOnly
 }
@@ -1149,6 +1156,7 @@ impl Default for Config {
             mpris_poll_ms: 100,
             visualize: default_visualize(),
             eq_bands_db: default_eq_bands_db(),
+            app_volume: default_app_volume(),
             transparent_background: true,
             album_border: default_album_border(),
             graphics_protocol: GraphicsProtocol::default(),
@@ -1326,6 +1334,7 @@ impl Config {
             || !raw.contains("keybind_download_song")
             || !raw.contains("keybind_download_current_song")
             || !raw.contains("keybind_cloud_match_or_upload_current")
+             || !raw.contains("app_volume")
              || !raw.contains("keybind_match_local_library")
              || !raw.contains("keybind_list_next_up")
              || !raw.contains("keybind_list_add_to_queue")

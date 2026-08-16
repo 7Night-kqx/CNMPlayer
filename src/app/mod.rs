@@ -4872,6 +4872,21 @@ cover_cache_dir,
             return;
         }
 
+        // 主页 Alt+↑/↓：调整本程序音量（与全屏同源、持久化、重启保持）。
+        if self.page != Page::Login
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && !adding_local_dir
+        {
+            let delta = if matches!(key.code, KeyCode::Up) {
+                0.05
+            } else {
+                -0.05
+            };
+            self.adjust_app_volume(delta);
+            return;
+        }
+
         if let Some(overlay) = self.overlay {
             self.handle_overlay_key(overlay, key).await;
             return;
@@ -5492,6 +5507,8 @@ cover_cache_dir,
             fs.player.volume = vol;
             drop(fs);
             self.audio_player.set_app_volume(vol);
+            self.config.app_volume = vol;
+            let _ = self.config.save();
             return;
         }
         if let Ok(sys) = crate::audio::system_volume::SystemVolume::try_new() {
@@ -5499,6 +5516,18 @@ cover_cache_dir,
             let delta = vol - current;
             let _ = sys.set_delta(delta);
         }
+    }
+
+    /// Adjust this app's own volume (rodio sink) by `delta`, persisting it to
+    /// config so it matches the fullscreen volume and survives restart.
+    fn adjust_app_volume(&mut self, delta: f32) {
+        let cur = self.audio_player.app_volume();
+        let v = (cur + delta).clamp(0.0, 1.0);
+        self.audio_player.set_app_volume(v);
+        self.config.app_volume = v;
+        let _ = self.config.save();
+        let pct = (v * 100.0) as u32;
+        self.set_toast(format!("音量 {pct}% / Volume {pct}%"));
     }
 
     fn seek_to_ratio(&mut self, ratio: f32) {
@@ -11569,6 +11598,8 @@ async fn match_local_track_online_free_checked(
                 fs.player.volume = v;
                 drop(fs);
                 self.audio_player.set_app_volume(v);
+                self.config.app_volume = v;
+                let _ = self.config.save();
             }
             Action::VolumeDown => {
                 let fs = self.fullscreen_state.as_mut().unwrap();
@@ -11576,6 +11607,8 @@ async fn match_local_track_online_free_checked(
                 fs.player.volume = v;
                 drop(fs);
                 self.audio_player.set_app_volume(v);
+                self.config.app_volume = v;
+                let _ = self.config.save();
             }
             Action::ToggleRepeatMode => {
                 self.playback_repeat_mode = self.playback_repeat_mode.next();
