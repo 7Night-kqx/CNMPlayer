@@ -7442,11 +7442,23 @@ cover_cache_dir,
                             .to_string()
                     });
                 } else {
-                    self.set_runtime_status(format!(
-                        "{}: {}",
-                        self.lang_text("收藏操作失败", "Like operation failed"),
-                        code
-                    ));
+                    // 非 200：多为网易云服务端对该曲目的单曲级限制（如版权/下架状态），
+                    // 非应用或网络问题，给出更明确提示。
+                    if code == 500 {
+                        self.set_runtime_status(format!(
+                            "{}: {} ({} {})",
+                            self.lang_text("收藏操作失败", "Like operation failed"),
+                            code,
+                            self.lang_text("服务器端拒绝该歌曲", "server rejected this song"),
+                            self.lang_text("非应用或网络问题", "not an app/network issue"),
+                        ));
+                    } else {
+                        self.set_runtime_status(format!(
+                            "{}: {}",
+                            self.lang_text("收藏操作失败", "Like operation failed"),
+                            code
+                        ));
+                    }
                 }
             }
             Err(err) => {
