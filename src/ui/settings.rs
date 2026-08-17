@@ -58,6 +58,8 @@ pub fn draw_settings_modal(frame: &mut Frame, app: &App) {
         Some(Overlay::SettingsAdvanced) => l(app, " 高级设置 ", " Advanced Settings "),
         Some(Overlay::SettingsKeybinds) => l(app, " 按键绑定 ", " Keybinds "),
         Some(Overlay::SettingsAbout) => " about ",
+        Some(Overlay::SettingsAccount) => l(app, " 账号操作 ", " Account "),
+        Some(Overlay::SettingsAccountPick) => l(app, " 切换账号 ", " Switch Account "),
         _ => l(app, " 设置 ", " Settings "),
     };
 
@@ -83,6 +85,8 @@ pub fn draw_settings_modal(frame: &mut Frame, app: &App) {
         Some(Overlay::SettingsPlayback) => draw_playback_settings(frame, app, inner),
         Some(Overlay::SettingsAdvanced) => draw_advanced_settings(frame, app, inner),
         Some(Overlay::SettingsKeybinds) => draw_keybind_settings(frame, app, inner),
+        Some(Overlay::SettingsAccount) => draw_account_settings(frame, app, inner),
+        Some(Overlay::SettingsAccountPick) => draw_account_picker(frame, app, inner),
         _ => draw_root_settings(frame, app, inner),
     }
 }
@@ -108,7 +112,7 @@ fn draw_root_settings(frame: &mut Frame, app: &App, inner: Rect) {
         format!("{}...", l(app, "播放设置", "Playback Settings")),
         format!("{}...", l(app, "按键绑定", "Keybinds")),
         format!("{}...", l(app, "高级设置", "Advanced Settings")),
-        l(app, "退出登录", "Logout").to_string(),
+        l(app, "切换/登录/退出 账号", "Switch/Login/Logout Account").to_string(),
         "about".to_string(),
     ];
 
@@ -132,6 +136,86 @@ fn draw_root_settings(frame: &mut Frame, app: &App, inner: Rect) {
     frame.render_widget(
         Paragraph::new("").style(Style::default().bg(app.theme.color_surface())),
         rows[2],
+    );
+}
+
+fn draw_account_settings(frame: &mut Frame, app: &App, inner: Rect) {
+    let current = if app.home_sidebar.user_name.is_empty() {
+        app.current_user_id.clone().unwrap_or_default()
+    } else {
+        app.home_sidebar.user_name.clone()
+    };
+    let items = vec![
+        l(app, "切换账号", "Switch Account").to_string(),
+        l(app, "登录新账号", "Login new account").to_string(),
+        format!("{}：{}", l(app, "退出登录", "Logout"), current),
+    ];
+
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let style = if idx == app.settings_account_menu_selected {
+                Style::default()
+                    .fg(app.theme.color_accent2())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.color_text())
+            };
+            Line::from(Span::styled(format!("  {}", text), style))
+        })
+        .collect();
+
+    render_settings_list(
+        frame,
+        lines,
+        app.settings_account_menu_selected,
+        inner,
+        &app.theme,
+    );
+}
+
+fn draw_account_picker(frame: &mut Frame, app: &App, inner: Rect) {
+    let items: Vec<String> = app
+        .settings_accounts
+        .iter()
+        .map(|account| {
+            let is_current = app.current_user_id.as_deref() == Some(account.uid.as_str());
+            let name = account
+                .nickname
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| account.uid.clone());
+            let marker = if is_current {
+                l(app, "（当前）", " (current)")
+            } else {
+                ""
+            };
+            format!("{}{}", name, marker)
+        })
+        .collect();
+
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let style = if idx == app.settings_account_selected {
+                Style::default()
+                    .fg(app.theme.color_accent2())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.color_text())
+            };
+            Line::from(Span::styled(format!("  {}", text), style))
+        })
+        .collect();
+
+    render_settings_list(
+        frame,
+        lines,
+        app.settings_account_selected,
+        inner,
+        &app.theme,
     );
 }
 

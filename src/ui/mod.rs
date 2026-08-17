@@ -40,6 +40,8 @@ pub fn draw_settings(frame: &mut Frame, app: &mut App) {
             | Some(Overlay::SettingsAdvanced)
             | Some(Overlay::SettingsKeybinds)
             | Some(Overlay::SettingsAbout)
+            | Some(Overlay::SettingsAccount)
+            | Some(Overlay::SettingsAccountPick)
     ) {
         settings::draw_settings_modal(frame, app);
     }

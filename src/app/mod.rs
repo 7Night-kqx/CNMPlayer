@@ -298,6 +298,8 @@ pub enum Overlay {
     SettingsAdvanced,
     SettingsKeybinds,
     SettingsAbout,
+    SettingsAccount,
+    SettingsAccountPick,
     SearchBox,
 }
 
@@ -3999,6 +4001,10 @@ pub liked_song_ids: HashSet<String>,
      pub cloud_song_ids: HashSet<String>,
      pub local_copy_index: HashMap<String, Vec<LocalCopyEntry>>,
      pub downloaded_songs: HashMap<String, DownloadedSongEntry>,
+     /// Currently active user ID used to namespace per-user caches
+     /// (local match cache, downloaded songs, rich lyrics overrides, home pinned).
+/// `None` = not logged in / user not resolved yet.
+    pub(crate) current_user_id: Option<String>,
      /// Local library track song_id (`local_*`) -> matched online Netease song_id.
      /// `None` value = attempted but no match found.
      pub local_match_cache: HashMap<String, LocalMatchCacheEntry>,
@@ -4075,6 +4081,11 @@ pub liked_song_ids: HashSet<String>,
     pub settings_advanced_selected: usize,
     pub settings_keybind_selected: usize,
     pub settings_keybind_rebinding: Option<usize>,
+    /// 账号操作子菜单：已保存账号列表（含当前账号）。
+    pub settings_accounts: Vec<crate::data::session::AccountInfo>,
+    pub settings_account_selected: usize,
+    /// 账号操作主菜单（切换账号/登录新账号/退出登录）的选中项。
+    pub settings_account_menu_selected: usize,
     pub session_cookie: Option<String>,
     pub should_quit: bool,
     pub launch_fullscreen_requested: bool,
@@ -4342,6 +4353,7 @@ cloud_song_ids: HashSet::new(),
              local_copy_index: HashMap::new(),
 
              downloaded_songs: HashMap::new(),
+            current_user_id: None,
              local_match_cache: HashMap::new(),
              local_match_started: HashSet::new(),
              local_match_rx: None,
@@ -4407,6 +4419,9 @@ cloud_song_ids: HashSet::new(),
             settings_advanced_selected: 0,
             settings_keybind_selected: 0,
             settings_keybind_rebinding: None,
+            settings_accounts: Vec::new(),
+            settings_account_selected: 0,
+            settings_account_menu_selected: 0,
             session_cookie: None,
             should_quit: false,
             launch_fullscreen_requested: false,
@@ -4598,27 +4613,9 @@ cover_cache_dir,
                         t0.elapsed()
                     );
                     app.session_cookie = app.api.session_cookie().map(|value| value.to_string());
-                    app.refresh_vip_audio_access().await;
-                    eprintln!("[START-DEBUG] +{:?} after refresh_vip_audio_access", t0.elapsed());
-                    let _ = app.refresh_liked_song_cache().await;
-                    eprintln!("[START-DEBUG] +{:?} after refresh_liked_song_cache", t0.elapsed());
-                    app.load_cloud_disk_summary().await;
-                    eprintln!("[START-DEBUG] +{:?} after load_cloud_disk_summary", t0.elapsed());
-                    app.start_cloud_disk_fetch(false);
-                    eprintln!("[START-DEBUG] +{:?} after start_cloud_disk_fetch", t0.elapsed());
-                    app.home.status_line = "已恢复上次登录，正在加载推荐歌单".to_string();
-                    app.begin_startup_loading();
-                    if let Err(err) = app.load_home_recommendations().await {
-                        app.home.status_line = format!("已恢复登录，但推荐加载失败: {}", err);
-                    }
+                    app.complete_login_flow("已恢复上次登录，正在加载推荐歌单").await;
                     eprintln!(
-                        "[START-DEBUG] +{:?} after load_home_recommendations",
-                        t0.elapsed()
-                    );
-                    app.finish_startup_loading();
-                    app.try_restore_playback_memory().await;
-                    eprintln!(
-                        "[START-DEBUG] +{:?} after try_restore_playback_memory (cookie path done)",
+                        "[START-DEBUG] +{:?} after complete_login_flow (cookie path done)",
                         t0.elapsed()
                     );
                     return Ok(app);
@@ -6095,6 +6092,8 @@ cover_cache_dir,
             Overlay::SettingsAdvanced => self.handle_settings_advanced_key(key),
             Overlay::SettingsKeybinds => self.handle_settings_keybinds_key(key),
             Overlay::SettingsAbout => self.handle_settings_about_key(key),
+            Overlay::SettingsAccount => self.handle_settings_account_key(key).await,
+            Overlay::SettingsAccountPick => self.handle_settings_account_pick_key(key).await,
             Overlay::SearchBox => self.handle_search_box_key(key).await,
         }
     }
@@ -9342,7 +9341,11 @@ Err(err) => {
     }
 
     fn downloaded_songs_path(&self) -> std::path::PathBuf {
-        resolve_cache_root(&self.config).join("downloaded_songs.json")
+        let root = resolve_cache_root(&self.config);
+        match &self.current_user_id {
+            Some(uid) => root.join("users").join(uid).join("downloaded_songs.json"),
+            None => root.join("downloaded_songs.json"),
+        }
     }
 
     fn load_downloaded_songs(&mut self) {
@@ -9372,7 +9375,11 @@ Err(err) => {
     }
 
     fn local_match_cache_path(&self) -> std::path::PathBuf {
-        resolve_cache_root(&self.config).join("local_match_cache.json")
+        let root = resolve_cache_root(&self.config);
+        match &self.current_user_id {
+            Some(uid) => root.join("users").join(uid).join("local_match_cache.json"),
+            None => root.join("local_match_cache.json"),
+        }
     }
 
     fn load_local_match_cache(&mut self) {
@@ -9390,7 +9397,12 @@ Err(err) => {
     }
 
     fn persist_local_match_cache(&mut self) {
-        if !self.local_match_cache_dirty {
+        self.persist_local_match_cache_impl(false);
+    }
+
+    /// `force` = true 时无视 `local_match_cache_dirty` 一律写盘（登出/切换用户时保证最近数据不丢）。
+    fn persist_local_match_cache_impl(&mut self, force: bool) {
+        if !force && !self.local_match_cache_dirty {
             return;
         }
         match serde_json::to_string(&self.local_match_cache) {
@@ -9401,6 +9413,84 @@ Err(err) => {
             }
             Err(err) => eprintln!("[CNMPlayer] failed to serialize local match cache: {err}"),
         }
+    }
+
+    /// 若 `users/{uid}/` 下不存在某用户级缓存文件，但全局旧路径存在，则一次性迁移到用户目录。
+    fn migrate_legacy_cache_file(&self, root: &std::path::Path, uid: &str, name: &str) {
+        let user_file = root.join("users").join(uid).join(name);
+        let legacy_file = root.join(name);
+        if user_file.exists() {
+            return;
+        }
+        if legacy_file.exists() {
+            let _ = std::fs::copy(&legacy_file, &user_file);
+        }
+    }
+
+    /// 激活某个用户，加载其按用户隔离的缓存（本地匹配/下载记录/主页固定块/富歌词覆盖）。
+    fn activate_user_caches(&mut self, uid: &str) {
+        if self.current_user_id.as_deref() == Some(uid) {
+            return;
+        }
+        // 切换前先把上一个用户的脏数据落盘，避免丢失或串到新用户。
+        if self.current_user_id.is_some() {
+            self.deactivate_user_caches();
+        }
+        let root = resolve_cache_root(&self.config);
+        let user_dir = root.join("users").join(uid);
+        let _ = std::fs::create_dir_all(&user_dir);
+
+        // 升级迁移：旧全局缓存首次进入某用户目录时复制过去。
+        self.migrate_legacy_cache_file(&root, uid, "local_match_cache.json");
+        self.migrate_legacy_cache_file(&root, uid, "downloaded_songs.json");
+
+        self.current_user_id = Some(uid.to_string());
+
+        self.local_match_cache.clear();
+        self.load_local_match_cache();
+
+        self.downloaded_songs.clear();
+        self.load_downloaded_songs();
+
+        let pin_path = user_dir.join("home_pinned.json");
+        if let Ok(data) = std::fs::read(&pin_path) {
+            if let Ok(pins) =
+                serde_json::from_str::<Vec<crate::data::config::HomePinnedTile>>(
+                    &String::from_utf8_lossy(&data),
+                )
+            {
+                self.config.home_pinned = pins;
+            }
+        }
+
+        let overrides_dir = user_dir.join("rich_lyrics_overrides");
+        let _ = std::fs::create_dir_all(&overrides_dir);
+        self.rich_lyrics_overrides_dir = Some(overrides_dir);
+        self.refresh_rich_lyrics_overrides();
+    }
+
+    /// 退出当前用户：把其内存中的用户级缓存落盘，再复位为空（应用级设置保持共享）。
+    fn deactivate_user_caches(&mut self) {
+        let Some(uid) = self.current_user_id.clone() else {
+            return;
+        };
+        let root = resolve_cache_root(&self.config);
+        let user_dir = root.join("users").join(&uid);
+        let _ = std::fs::create_dir_all(&user_dir);
+
+        self.persist_local_match_cache_impl(true);
+        self.save_downloaded_songs();
+        if let Ok(data) = serde_json::to_string(&self.config.home_pinned) {
+            let _ = std::fs::write(user_dir.join("home_pinned.json"), data);
+        }
+
+        self.current_user_id = None;
+        self.local_match_cache.clear();
+        self.local_match_cache_dirty = false;
+        self.downloaded_songs.clear();
+        self.config.home_pinned = Vec::new();
+        self.rich_lyrics_overrides.clear();
+        self.rich_lyrics_overrides_dir = Some(root.join("tmplayer_matched_overrides"));
     }
 
     pub fn has_downloaded_copy(&self, title: &str, artist: &str, duration_ms: Option<i64>, album: &str) -> bool {
@@ -10046,7 +10136,12 @@ async fn match_local_track_online_free_checked(
                     self.settings_advanced_selected = 0;
                     self.overlay = Some(Overlay::SettingsAdvanced);
                 }
-                6 => self.logout_to_login().await,
+                6 => {
+                    self.settings_accounts = crate::data::session::list_accounts();
+                    self.settings_account_selected = 0;
+                    self.settings_account_menu_selected = 0;
+                    self.overlay = Some(Overlay::SettingsAccount);
+                }
                 7 => {
                     self.overlay = Some(Overlay::SettingsAbout);
                 }
@@ -10309,6 +10404,123 @@ async fn match_local_track_online_free_checked(
             }
             _ => {}
         }
+    }
+
+    /// 账号操作主菜单：`[切换账号] + [登录新账号] + [退出登录]`。
+    async fn handle_settings_account_key(&mut self, key: KeyEvent) {
+        const TOTAL: usize = 3;
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = Some(Overlay::Settings);
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+                    self.close_overlay();
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.settings_account_menu_selected =
+                    (self.settings_account_menu_selected + TOTAL - 1) % TOTAL;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.settings_account_menu_selected =
+                    (self.settings_account_menu_selected + 1) % TOTAL;
+            }
+            KeyCode::Enter => match self.settings_account_menu_selected {
+                0 => {
+                    // 切换账号 → 进入账号选择页
+                    self.settings_accounts = crate::data::session::list_accounts();
+                    self.settings_account_selected = 0;
+                    self.overlay = Some(Overlay::SettingsAccountPick);
+                }
+                1 => {
+                    // 登录新账号
+                    self.logout_to_login().await;
+                }
+                _ => {
+                    // 退出登录（注销当前账号，从列表移除）
+                    self.logout_current_account().await;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// 账号选择页：列出已保存账号，选择后切换。
+    async fn handle_settings_account_pick_key(&mut self, key: KeyEvent) {
+        let total = self.settings_accounts.len();
+        if total == 0 {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = Some(Overlay::SettingsAccount);
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+                    self.close_overlay();
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.settings_account_selected =
+                    (self.settings_account_selected + total - 1) % total;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.settings_account_selected =
+                    (self.settings_account_selected + 1) % total;
+            }
+            KeyCode::Enter => {
+                let uid = self.settings_accounts[self.settings_account_selected].uid.clone();
+                self.switch_to_account(&uid).await;
+            }
+            _ => {}
+        }
+    }
+
+    /// 切换到已保存的某个账号（免重输凭证）。
+    async fn switch_to_account(&mut self, uid: &str) {
+        let Some(cookie) = crate::data::session::account_cookie(uid) else {
+            self.set_toast("账号会话不存在 / Account session missing");
+            self.overlay = Some(Overlay::Settings);
+            return;
+        };
+        let nickname = self
+            .settings_accounts
+            .iter()
+            .find(|a| a.uid == uid)
+            .and_then(|a| a.nickname.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uid.to_string());
+        // 先重置当前会话（停播、清队列、落盘当前用户缓存、回登录页），再恢复目标账号。
+        self.logout_to_login().await;
+        match self.api.validate_cookie(&cookie).await {
+            Ok(true) => {
+                self.session_cookie = self.api.session_cookie().map(|v| v.to_string());
+                self.complete_login_flow(&format!("已切换到用户 {}", nickname)).await;
+                self.page = Page::Home;
+                self.close_overlay();
+            }
+            Ok(false) => {
+                self.set_toast("该账号登录已过期，请重新登录 / Session expired, please re-login");
+                self.overlay = Some(Overlay::Settings);
+            }
+            Err(err) => {
+                self.set_toast(format!(
+                    "{}: {}",
+                    self.lang_text("切换失败", "Switch failed"),
+                    err
+                ));
+                self.overlay = Some(Overlay::Settings);
+            }
+        }
+    }
+
+    /// 注销当前账号：移除其会话并从账号列表删除，回到登录页。
+    async fn logout_current_account(&mut self) {
+        if let Some(uid) = self.current_user_id.clone() {
+            let _ = crate::data::session::remove_account(&uid);
+        }
+        self.logout_to_login().await;
     }
 
     fn apply_settings_general_delta(&mut self, delta: i32) {
@@ -13969,6 +14181,7 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
     }
 
     async fn logout_to_login(&mut self) {
+        self.deactivate_user_caches();
         self.close_overlay();
         self.page = Page::Login;
         self.search_return_page = Page::Home;
@@ -13977,9 +14190,11 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
         self.settings_playback_selected = 0;
         self.settings_keybind_selected = 0;
         self.settings_keybind_rebinding = None;
+        self.settings_accounts = Vec::new();
+        self.settings_account_selected = 0;
+        self.settings_account_menu_selected = 0;
         self.session_cookie = None;
         self.api.clear_cookie();
-        let _ = session::clear_cookie();
         self.clear_playback_memory();
         self.vip_audio_unlocked = false;
         self.config.audio_quality = self.config.audio_quality.clamp_for_vip(false);
@@ -18818,15 +19033,28 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
 
     async fn mark_login_success(&mut self, text: &str) {
         self.session_cookie = self.api.session_cookie().map(|value| value.to_string());
-        if let Some(cookie) = self.session_cookie.as_deref() {
-            let _ = session::save_cookie(cookie);
-        }
+        self.complete_login_flow(text).await;
+    }
+
+    /// 登录后（或切换到已保存账号后）的公共初始化流程，并把当前账号写入会话存储。
+    async fn complete_login_flow(&mut self, text: &str) {
         self.refresh_vip_audio_access().await;
         let _ = self.refresh_liked_song_cache().await;
         self.home_sidebar = HomeSidebarState::default();
         self.cloud_song_ids.clear();
         self.cloud_disk_loading = false;
         self.cloud_disk_fetch_rx = None;
+        if let Ok(uid) = self.resolve_current_user_id().await {
+            self.activate_user_caches(&uid);
+            if let Some(cookie) = self.session_cookie.clone() {
+                let _ = crate::data::session::save_account(
+                    &uid,
+                    &cookie,
+                    Some(self.home_sidebar.user_name.as_str()),
+                    self.home_sidebar.avatar_url.as_deref(),
+                );
+            }
+        }
         self.playlist_detail_fetch_loading = false;
         self.playlist_detail_fetch_rx = None;
         self.playlist_detail_fetch_playlist_id = None;
