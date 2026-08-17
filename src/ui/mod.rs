@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 pub mod author;
 pub mod borders;
 pub mod cloud_upload;
+pub mod compare;
 pub mod fullscreen;
 pub mod fullscreen_state;
 pub mod home;
@@ -153,6 +154,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     {
         crate::ui::recognize::draw_recognize_overlay(frame, app);
     }
+
+    draw_u_match_dialog(frame, app);
 
     draw_toast(frame, app);
     draw_fullscreen_transition(frame, app);
@@ -413,4 +416,170 @@ pub fn render_key_hint(
             .alignment(ratatui::layout::Alignment::Left),
         area,
     );
+}
+
+/// 从 PlaybackTrack 构造比较字段。
+fn compare_fields_from_track(track: &crate::app::PlaybackTrack) -> crate::ui::compare::CompareFields {
+    crate::ui::compare::CompareFields {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        song_id: track.song_id.clone(),
+        duration_ms: track.duration_ms,
+    }
+}
+
+/// 渲染 U 键「按歌曲ID匹配」菜单 / ID输入 / 比较确认弹窗。
+fn draw_u_match_dialog(frame: &mut Frame, app: &mut App) {
+    use crate::app::UTarget;
+    use crate::ui::compare::{draw_compare_dialog, CompareFields};
+
+    if app.u_choice.is_some() {
+        let c = app.u_choice.as_ref().unwrap();
+        let is_cloud = matches!(c.target, UTarget::Cloud(_));
+        let focused = c.focused;
+        let (zh, en) = if is_cloud {
+            ("云盘匹配纠正", "Cloud Match Correct")
+        } else {
+            ("云盘上传", "Cloud Upload")
+        };
+        draw_u_match_menu(frame, app, zh, en, focused);
+        return;
+    }
+    if app.u_id_input.is_some() {
+        let buf = app.u_id_input.as_ref().unwrap().buf.clone();
+        draw_u_id_input(frame, app, &buf);
+        return;
+    }
+    if app.u_compare.is_some() {
+        let c = app.u_compare.as_ref().unwrap();
+        let original = match &c.target {
+            UTarget::Cloud(t) => compare_fields_from_track(&t.track),
+            UTarget::Local(t) => compare_fields_from_track(&t.track),
+        };
+        let matched = CompareFields {
+            title: c.matched.title.clone().unwrap_or_default(),
+            artist: c.matched.artist.clone().unwrap_or_default(),
+            album: c.matched.album.clone().unwrap_or_default(),
+            song_id: c.matched.song_id.clone().unwrap_or_default(),
+            duration_ms: c.matched.duration_ms.unwrap_or(0),
+        };
+        let is_cloud = matches!(c.target, UTarget::Cloud(_));
+        let (zh, en) = if is_cloud {
+            ("确认云盘匹配", "Confirm Cloud Match")
+        } else {
+            ("确认上传", "Confirm Upload")
+        };
+        draw_compare_dialog(frame, app, zh, en, &original, &matched);
+    }
+}
+
+/// U 键二选一菜单弹窗。
+fn draw_u_match_menu(
+    frame: &mut Frame,
+    app: &mut App,
+    title_zh: &str,
+    title_en: &str,
+    focused: usize,
+) {
+    let full = frame.area();
+    let lang = |zh: &str, en: &str| app.lang_text(zh, en).to_string();
+    let options = [
+        lang("按歌曲名称搜索匹配", "Match by song name"),
+        lang("按歌曲ID匹配", "Match by song ID"),
+    ];
+    let hint = lang("↑↓ 选择   Enter 确认   Esc 取消", "↑↓ select   Enter confirm   Esc cancel");
+    let w = ((options[0].width().max(options[1].width()).max(hint.width()) + 8) as u16)
+        .min(full.width.saturating_sub(2));
+    let h = 7u16;
+    let x = full.x + (full.width.saturating_sub(w)) / 2;
+    let y = full.y + (full.height.saturating_sub(h)) / 2;
+    let dialog = Rect { x, y, width: w, height: h };
+    let dialog_style = Style::default()
+        .fg(app.theme.color_text())
+        .bg(app.theme.color_surface());
+    frame.render_widget(Clear, dialog);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_set(crate::ui::borders::SOLID_BORDER)
+            .title(Line::from(Span::styled(
+                format!(" {} ", lang(title_zh, title_en)),
+                Style::default().fg(app.theme.color_accent()),
+            )))
+            .style(dialog_style),
+        dialog,
+    );
+    let inner = dialog.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let mut rows: Vec<Line> = Vec::new();
+    for (idx, opt) in options.iter().enumerate() {
+        if idx == focused {
+            rows.push(Line::from(Span::styled(
+                format!(" ▶ {} ", opt),
+                Style::default()
+                    .fg(app.theme.color_accent())
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            rows.push(Line::from(Span::styled(
+                format!("   {} ", opt),
+                Style::default().fg(app.theme.color_subtext()),
+            )));
+        }
+    }
+    rows.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(app.theme.color_subtext()),
+    )));
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+/// U 键按歌曲ID匹配的 ID 输入弹窗。
+fn draw_u_id_input(frame: &mut Frame, app: &mut App, buf: &str) {
+    let full = frame.area();
+    let lang = |zh: &str, en: &str| app.lang_text(zh, en).to_string();
+    let label = lang("输入歌曲ID", "Enter song ID");
+    let hint = lang("Enter 确认   Esc 取消", "Enter confirm   Esc cancel");
+    let w = ((label.width().max(hint.width()) + 8) as u16)
+        .min(full.width.saturating_sub(2));
+    let h = 7u16;
+    let x = full.x + (full.width.saturating_sub(w)) / 2;
+    let y = full.y + (full.height.saturating_sub(h)) / 2;
+    let dialog = Rect { x, y, width: w, height: h };
+    let dialog_style = Style::default()
+        .fg(app.theme.color_text())
+        .bg(app.theme.color_surface());
+    frame.render_widget(Clear, dialog);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_set(crate::ui::borders::SOLID_BORDER)
+            .title(Line::from(Span::styled(
+                format!(" {} ", lang("按歌曲ID匹配", "Match by song ID")),
+                Style::default().fg(app.theme.color_accent()),
+            )))
+            .style(dialog_style),
+        dialog,
+    );
+    let inner = dialog.inner(ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let mut rows: Vec<Line> = Vec::new();
+    rows.push(Line::from(Span::styled(
+        label,
+        Style::default().fg(app.theme.color_subtext()),
+    )));
+    let input_style = Style::default().fg(app.theme.color_accent());
+    let input_text: Line = if buf.is_empty() {
+        Line::from(Span::styled(
+            app.lang_text("（输入ID）", "(type ID)"),
+            Style::default().fg(app.theme.color_subtext()),
+        ))
+    } else {
+        Line::from(Span::styled(buf, input_style))
+    };
+    rows.push(input_text);
+    rows.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(app.theme.color_subtext()),
+    )));
+    frame.render_widget(Paragraph::new(rows), inner);
 }

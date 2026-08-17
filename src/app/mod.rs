@@ -1602,6 +1602,46 @@ impl Default for CloudMatchState {
     }
 }
 
+/// 云盘纠错目标（当前被纠正的云盘曲目）。
+#[derive(Debug, Clone)]
+pub struct UCloudTarget {
+    pub track: PlaybackTrack,
+}
+
+/// 本地上传目标（当前待上传的本地曲目）。
+#[derive(Debug, Clone)]
+pub struct ULocalTarget {
+    pub track: PlaybackTrack,
+}
+
+/// U 键二选一菜单目标。
+#[derive(Debug, Clone)]
+pub enum UTarget {
+    Cloud(UCloudTarget),
+    Local(ULocalTarget),
+}
+
+/// U 键二选一菜单（默认搜索匹配 / 按歌曲ID匹配）。
+#[derive(Debug, Clone)]
+pub struct UChoice {
+    pub target: UTarget,
+    pub focused: usize,
+}
+
+/// U 键按ID匹配的 ID 输入态。
+#[derive(Debug, Clone)]
+pub struct UIdInput {
+    pub target: UTarget,
+    pub buf: String,
+}
+
+/// U 键按ID匹配的比较确认态（原曲 vs 匹配曲）。
+#[derive(Clone)]
+pub struct UCompare {
+    pub target: UTarget,
+    pub matched: SearchItem,
+}
+
 impl CloudMatchState {
     fn visible_len(&self) -> usize {
         self.results.len()
@@ -3932,6 +3972,10 @@ pub struct App {
     pub search: SearchState,
     pub cloud_match: CloudMatchState,
     pub cloud_match_above_detail: bool,
+    /// U 键「按歌曲ID匹配」的菜单 / ID输入 / 比较确认状态。
+    pub u_choice: Option<UChoice>,
+    pub u_id_input: Option<UIdInput>,
+    pub u_compare: Option<UCompare>,
     /// User-picked metadata source (Manual mode) to write after the download.
     picked_metadata_write: Option<PickedMetadataWrite>,
     /// Queued async write of the picked metadata into the finished download file.
@@ -4111,6 +4155,7 @@ pub liked_song_ids: HashSet<String>,
     pub save_metadata_pending_save: Option<crate::app::state::PendingSaveInfo>,
     pub save_metadata_matched_online_id: Option<String>,
     pub save_metadata_picked_item: Option<SearchItem>,
+    pub save_metadata_id_input: Option<String>,
     pub save_metadata_fetch_key: Option<crate::data::remote_fetch::TrackKey>,
     pub save_metadata_fetch_source: Option<crate::data::remote_fetch::FetchSource>,
     pub save_metadata_fetch_start: Option<Instant>,
@@ -4277,6 +4322,9 @@ impl App {
             search: SearchState::default(),
             cloud_match: CloudMatchState::default(),
             cloud_match_above_detail: false,
+            u_choice: None,
+            u_id_input: None,
+            u_compare: None,
             picked_metadata_write: None,
             pending_metadata_write_apply: None,
             upload_after_params: None,
@@ -4431,6 +4479,7 @@ cover_cache_dir,
             save_metadata_pending_save: None,
             save_metadata_matched_online_id: None,
             save_metadata_picked_item: None,
+            save_metadata_id_input: None,
             save_metadata_target: None,
             save_metadata_fetch_key: None,
             save_metadata_fetch_source: None,
@@ -4776,6 +4825,8 @@ cover_cache_dir,
         if self.page == Page::FullscreenPlayback {
             if self.track_detail.is_some() {
                 self.handle_track_detail_key(key).await;
+            } else if self.u_choice.is_some() || self.u_id_input.is_some() || self.u_compare.is_some() {
+                self.handle_u_match_key(key).await;
             } else if self.queue_panel.is_fully_open() {
                 if self.try_handle_queue_panel_playback_hotkey(key).await {
                     return;
@@ -4801,6 +4852,11 @@ cover_cache_dir,
 
         if self.track_detail.is_some() {
             self.handle_track_detail_key(key).await;
+            return;
+        }
+
+        if self.u_choice.is_some() || self.u_id_input.is_some() || self.u_compare.is_some() {
+            self.handle_u_match_key(key).await;
             return;
         }
 
@@ -10759,9 +10815,15 @@ async fn match_local_track_online_free_checked(
         };
         let in_cloud = self.cloud_song_ids.contains(&track.song_id);
         if in_cloud {
-            self.start_cloud_song_match(Some(track)).await;
+            self.u_choice = Some(UChoice {
+                target: UTarget::Cloud(UCloudTarget { track }),
+                focused: 0,
+            });
         } else if track.is_local {
-            self.start_local_cloud_upload(Some(track)).await;
+            self.u_choice = Some(UChoice {
+                target: UTarget::Local(ULocalTarget { track }),
+                focused: 0,
+            });
         } else {
             self.set_toast(self.lang_text(
                 "该歌曲无云盘操作",
@@ -10969,6 +11031,229 @@ async fn match_local_track_online_free_checked(
         Ok(())
     }
 
+    /// 处理 U 键「按歌曲ID匹配」菜单 / ID输入 / 比较确认。
+    async fn handle_u_match_key(&mut self, key: KeyEvent) {
+        if let Some(choice) = self.u_choice.clone() {
+            match key.code {
+                KeyCode::Esc => self.u_choice = None,
+                KeyCode::Up | KeyCode::BackTab => {
+                    if let Some(c) = self.u_choice.as_mut() {
+                        c.focused = 0;
+                    }
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if let Some(c) = self.u_choice.as_mut() {
+                        c.focused = 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    let target = choice.target.clone();
+                    if choice.focused == 0 {
+                        self.u_choice = None;
+                        match &target {
+                            UTarget::Cloud(t) => {
+                                self.start_cloud_song_match(Some(t.track.clone())).await
+                            }
+                            UTarget::Local(t) => {
+                                self.start_local_cloud_upload(Some(t.track.clone())).await
+                            }
+                        }
+                    } else {
+                        self.u_id_input = Some(UIdInput { target, buf: String::new() });
+                        self.u_choice = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(input) = self.u_id_input.clone() {
+            match key.code {
+                KeyCode::Esc => {
+                    let target = input.target.clone();
+                    self.u_id_input = None;
+                    self.u_choice = Some(UChoice { target, focused: 1 });
+                }
+                KeyCode::Enter => {
+                    let id = input.buf.trim().to_string();
+                    let target = input.target.clone();
+                    if id.is_empty() {
+                        return;
+                    }
+                    self.u_id_input = None;
+                    self.fetch_and_open_u_compare(target, id).await;
+                }
+                KeyCode::Backspace => {
+                    if let Some(i) = self.u_id_input.as_mut() {
+                        i.buf.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(i) = self.u_id_input.as_mut() {
+                        i.buf.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(compare) = self.u_compare.clone() {
+            match key.code {
+                KeyCode::Esc => {
+                    let target = compare.target.clone();
+                    self.u_compare = None;
+                    self.u_choice = Some(UChoice { target, focused: 1 });
+                }
+                KeyCode::Enter => self.confirm_u_compare(compare).await,
+                _ => {}
+            }
+            return;
+        }
+    }
+
+    /// 按 ID 取回歌曲并打开「原曲 vs 匹配曲」比较确认框。
+    async fn fetch_and_open_u_compare(&mut self, target: UTarget, id: String) {
+        let matched = match self.api.song_detail(&id).await {
+            Ok(resp) if response_code(&resp) == 200 => {
+                let items = resp
+                    .body
+                    .pointer("/songs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| parse_song_items(a))
+                    .unwrap_or_default();
+                items.into_iter().next()
+            }
+            _ => None,
+        };
+        let Some(matched) = matched else {
+            self.set_toast("未找到该歌曲ID / Song not found for this ID");
+            self.u_choice = Some(UChoice { target, focused: 1 });
+            return;
+        };
+        self.u_compare = Some(UCompare { target, matched });
+    }
+
+    /// 提交 U 键按ID匹配：云盘纠错或本地上传。
+    async fn confirm_u_compare(&mut self, compare: UCompare) {
+        match compare.target {
+            UTarget::Cloud(t) => {
+                let cloud_song_id = t.track.song_id;
+                let Some(matched_id) = compare.matched.song_id.clone() else {
+                    self.set_toast("该歌曲缺少在线信息 / Song has no online id");
+                    return;
+                };
+                let uid = match self.resolve_current_user_id().await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        self.set_toast(format!(
+                            "{}: {}",
+                            self.lang_text("获取用户失败", "Failed to get user"),
+                            e
+                        ));
+                        return;
+                    }
+                };
+                match self.api.cloud_match(&uid, &cloud_song_id, &matched_id).await {
+                    Ok(r) if response_code(&r) == 200 => {
+                        let title = compare.matched.title.clone().unwrap_or_default();
+                        let artist = compare.matched.artist.clone().unwrap_or_default();
+                        self.apply_cloud_match_to_local_item(
+                            &cloud_song_id,
+                            &title,
+                            &artist,
+                            compare.matched.album.as_deref(),
+                        );
+                        self.start_cloud_disk_fetch(true);
+                        self.set_toast(format!(
+                            "{} {} - {}",
+                            self.lang_text("已匹配", "Matched"),
+                            title,
+                            artist
+                        ));
+                        self.u_compare = None;
+                    }
+                    Ok(r) => {
+                        self.set_toast(format!(
+                            "{} ({}): {}",
+                            self.lang_text("匹配失败", "Match failed"),
+                            response_code(&r),
+                            response_message(&r)
+                        ));
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("匹配失败: {e}"));
+                    }
+                }
+            }
+            UTarget::Local(t) => {
+                let Some(path) = t.track.file_path.clone() else {
+                    self.set_toast("该歌曲无本地文件 / No local file for this song");
+                    return;
+                };
+                let song_id = compare.matched.song_id.clone().unwrap_or_default();
+                let picked_title = compare.matched.title.clone().unwrap_or_default();
+                let picked_artist = compare.matched.artist.clone().unwrap_or_default();
+                let picked_album = compare.matched.album.clone().unwrap_or_default();
+                let title = if picked_title.is_empty() {
+                    t.track.title
+                } else {
+                    picked_title
+                };
+                let artist = if picked_artist.is_empty() {
+                    t.track.artist
+                } else {
+                    picked_artist
+                };
+                let album = if picked_album.is_empty() {
+                    String::new()
+                } else {
+                    picked_album
+                };
+                let duration_ms = t.track.duration_ms;
+                let uid = match self.resolve_current_user_id().await {
+                    Ok(u) => u,
+                    Err(_) => String::new(),
+                };
+                if !song_id.is_empty() && self.cloud_song_ids.contains(&song_id) {
+                    match self.api.user_cloud_del(&song_id).await {
+                        Ok(r) if response_code(&r) == 200 => {
+                            self.start_cloud_disk_fetch(true);
+                        }
+                        Ok(r) => {
+                            self.set_toast(format!(
+                                "{} ({}): {}",
+                                self.lang_text("删除冲突云盘条目失败", "Failed to delete conflicting cloud entry"),
+                                response_code(&r),
+                                response_message(&r)
+                            ));
+                            return;
+                        }
+                        Err(e) => {
+                            self.set_toast(format!(
+                                "{}: {}",
+                                self.lang_text("删除冲突云盘条目失败", "Failed to delete conflicting cloud entry"),
+                                e
+                            ));
+                            return;
+                        }
+                    }
+                }
+                self.u_compare = None;
+                self.start_cloud_upload(
+                    path,
+                    song_id,
+                    title,
+                    artist,
+                    album,
+                    duration_ms,
+                    uid,
+                    true,
+                )
+                .await;
+            }
+        }
+    }
+
     async fn confirm_metadata_write_match(&mut self) {
         let Some(picked) = self.cloud_match.results.get(self.cloud_match.focused_idx) else {
             return;
@@ -11141,7 +11426,16 @@ async fn match_local_track_online_free_checked(
             return;
         }
         if keybind_matches(&self.config.keybind_cloud_song_match, key) {
-            self.start_local_cloud_upload(None).await;
+            let vis_idx = self.local_library.focused_idx;
+            if let Some(actual_idx) = self.local_library.actual_index(vis_idx) {
+                if let Some(track) = self.local_library.library.tracks.get(actual_idx) {
+                    let playback = crate::local_library::build_playback_track(track);
+                    self.u_choice = Some(UChoice {
+                        target: UTarget::Local(ULocalTarget { track: playback }),
+                        focused: 0,
+                    });
+                }
+            }
             return;
         }
         if keybind_matches(&self.config.keybind_open_track_detail, key) {
@@ -12597,7 +12891,14 @@ async fn match_local_track_online_free_checked(
         if self.playlist.id.as_deref() == Some(CLOUD_DISK_PLAYLIST_ID)
             && keybind_matches(&self.config.keybind_cloud_song_match, key)
         {
-            self.start_cloud_song_match(None).await;
+            if let Some(track) = self.playlist.tracks.get(self.playlist.focused_idx) {
+                if let Some(playback) = PlaybackTrack::from_playlist_track(track) {
+                    self.u_choice = Some(UChoice {
+                        target: UTarget::Cloud(UCloudTarget { track: playback }),
+                        focused: 0,
+                    });
+                }
+            }
             return;
         }
         if keybind_matches(&self.config.keybind_open_track_detail, key) {
@@ -12812,7 +13113,10 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
                     if self.cloud_match.active {
                         self.cloud_match.active = false;
                     }
-                    self.start_cloud_song_match(Some(track)).await;
+                    self.u_choice = Some(UChoice {
+                        target: UTarget::Cloud(UCloudTarget { track }),
+                        focused: 0,
+                    });
                 } else {
                     self.set_toast(self.lang_text(
                         "该歌曲无云盘操作",
@@ -16847,6 +17151,7 @@ fn tick_cloud_upload(&mut self) {
         self.save_metadata_active = true;
         self.save_metadata_matched_online_id = None;
         self.save_metadata_picked_item = None;
+        self.save_metadata_id_input = None;
         self.save_metadata_direct = false;
     }
 
@@ -16928,7 +17233,7 @@ fn tick_cloud_upload(&mut self) {
 
     async fn start_save_metadata_fetch(&mut self) {
         self.ensure_remote_fetch_worker();
-        if self.save_metadata_source_index == 4 {
+        if self.save_metadata_source_index == 5 {
             let Some(path) = self.save_metadata_source_track().and_then(|n| n.file_path) else {
                 self.set_toast("仅支持本地文件 / Local files only");
                 self.save_metadata_active = false;
@@ -16985,8 +17290,8 @@ fn tick_cloud_upload(&mut self) {
         let source = match self.save_metadata_source_index {
             0 => crate::data::remote_fetch::FetchSource::Auto,
             1 => crate::data::remote_fetch::FetchSource::Netease,
-            2 => crate::data::remote_fetch::FetchSource::QQ,
-            3 => crate::data::remote_fetch::FetchSource::KuGou,
+            3 => crate::data::remote_fetch::FetchSource::QQ,
+            4 => crate::data::remote_fetch::FetchSource::KuGou,
             _ => crate::data::remote_fetch::FetchSource::Auto,
         };
         let online_id = match self.save_metadata_source_track() {
@@ -17352,6 +17657,34 @@ fn tick_cloud_upload(&mut self) {
     }
 
     async fn handle_save_metadata_key(&mut self, key: KeyEvent) {
+        if let Some(buf) = self.save_metadata_id_input.clone() {
+            match key.code {
+                KeyCode::Esc => self.save_metadata_id_input = None,
+                KeyCode::Backspace => {
+                    if let Some(i) = self.save_metadata_id_input.as_mut() {
+                        i.pop();
+                    }
+                }
+                KeyCode::Enter => {
+                    let id = buf.trim().to_string();
+                    if id.is_empty() {
+                        return;
+                    }
+                    self.save_metadata_id_input = None;
+                    self.send_save_metadata_fetch_request(
+                        crate::data::remote_fetch::FetchSource::Netease,
+                        Some(id),
+                    );
+                }
+                KeyCode::Char(c) => {
+                    if let Some(i) = self.save_metadata_id_input.as_mut() {
+                        i.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match self.save_metadata_phase {
             SaveMetadataPhase::SourceSelect => match key.code {
                 KeyCode::Esc => {
@@ -17359,19 +17692,19 @@ fn tick_cloud_upload(&mut self) {
                 }
                 KeyCode::Up | KeyCode::BackTab => {
                     self.save_metadata_source_index = if self.save_metadata_source_index == 0 {
-                        4
+                        5
                     } else {
                         self.save_metadata_source_index - 1
                     };
                 }
                 KeyCode::Down | KeyCode::Tab => {
-                    self.save_metadata_source_index = (self.save_metadata_source_index + 1) % 5;
+                    self.save_metadata_source_index = (self.save_metadata_source_index + 1) % 6;
                 }
                 KeyCode::Enter => {
-                    if self.save_metadata_source_index == 1 {
-                        self.start_save_metadata_match().await;
-                    } else {
-                        self.start_save_metadata_fetch().await;
+                    match self.save_metadata_source_index {
+                        1 => self.start_save_metadata_match().await,
+                        2 => self.save_metadata_id_input = Some(String::new()),
+                        _ => self.start_save_metadata_fetch().await,
                     }
                 }
                 _ => {}

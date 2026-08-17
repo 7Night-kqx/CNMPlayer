@@ -121,6 +121,7 @@ fn draw_source_select(frame: &mut Frame, app: &App, size: Rect) {
     let sources = [
         ("Auto", "自动匹配"),
         ("Netease", "网易云音乐"),
+        ("ByNeteaseSongId", "按照网易云歌曲ID匹配"),
         ("QQ", "QQ音乐"),
         ("KuGou", "酷狗音乐"),
         ("Local", "本地文件"),
@@ -164,6 +165,69 @@ fn draw_source_select(frame: &mut Frame, app: &App, size: Rect) {
     let p = Paragraph::new(lines)
         .style(Style::default().bg(app.theme.color_surface()))
         .wrap(Wrap { trim: true });
+    frame.render_widget(p, inner);
+
+    if let Some(buf) = &app.save_metadata_id_input {
+        draw_save_metadata_id_input(frame, app, size, buf);
+    }
+}
+
+fn draw_save_metadata_id_input(frame: &mut Frame, app: &App, size: Rect, buf: &str) {
+    let title = lang_text(app, "按照网易云歌曲ID匹配", "By Netease Song ID");
+    let label = lang_text(app, "输入歌曲ID", "Enter song ID");
+    let hint = lang_text(app, "Enter 确认   Esc 取消", "Enter confirm   Esc cancel");
+
+    let title_w = UnicodeWidthStr::width(title);
+    let label_w = UnicodeWidthStr::width(label);
+    let hint_w = UnicodeWidthStr::width(hint);
+    let w = ((title_w.max(label_w).max(hint_w) + 8) as u16).min(size.width.saturating_sub(2));
+    let h = 7u16;
+    let x = size.x + (size.width.saturating_sub(w)) / 2;
+    let y = size.y + (size.height.saturating_sub(h)) / 2;
+    let area = Rect { x, y, width: w, height: h };
+    frame.render_widget(ratatui::widgets::Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(crate::ui::borders::SOLID_BORDER)
+        .title(format!(" {} ", title))
+        .style(
+            Style::default()
+                .fg(app.theme.color_accent())
+                .bg(app.theme.color_surface()),
+        );
+    frame.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    let input_text = if buf.is_empty() {
+        lang_text(app, "（输入ID）", "(type ID)").to_string()
+    } else {
+        buf.to_string()
+    };
+    let lines = vec![
+        Line::styled(
+            label,
+            Style::default()
+                .fg(app.theme.color_subtext())
+                .bg(app.theme.color_surface()),
+        ),
+        Line::styled(
+            input_text,
+            Style::default()
+                .fg(app.theme.color_accent())
+                .bg(app.theme.color_surface()),
+        ),
+        Line::styled(
+            hint,
+            Style::default()
+                .fg(app.theme.color_subtext())
+                .bg(app.theme.color_surface()),
+        ),
+    ];
+    let p = Paragraph::new(lines).style(Style::default().bg(app.theme.color_surface()));
     frame.render_widget(p, inner);
 }
 
