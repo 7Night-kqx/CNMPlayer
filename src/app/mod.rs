@@ -2779,15 +2779,6 @@ pub(crate) struct LocalMatchResult {
     pub failed: bool,
 }
 
-/// Disk-cached local track -> online song match. `mtime` is the local file's
-/// mtime at match time; a mismatch invalidates the entry so replaced files are
-/// re-matched. `matched` is `None` when the track was attempted with no match.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LocalMatchCacheEntry {
-    pub mtime: u64,
-    pub matched: Option<String>,
-}
-
 /// Background match outcome for a local track. `Matched(None)` means every search
 /// returned a healthy (200) response but no candidate scored high enough;
 /// `ApiFailed` means requests errored or were rate-limited (busy), so the caller
@@ -4021,7 +4012,6 @@ pub liked_song_ids: HashSet<String>,
     pub(crate) current_user_id: Option<String>,
      /// Local library track song_id (`local_*`) -> matched online Netease song_id.
      /// `None` value = attempted but no match found.
-     pub local_match_cache: HashMap<String, LocalMatchCacheEntry>,
      /// Keys already queued/attempted so the matcher never re-processes them.
      local_match_started: HashSet<String>,
      local_match_rx: Option<Receiver<LocalMatchResult>>,
@@ -4033,10 +4023,6 @@ pub liked_song_ids: HashSet<String>,
      /// Whether the currently running match was triggered manually (Ctrl+R),
      /// which shows `x/m` progress toasts.
      local_match_manual: bool,
-     /// Whether the in-memory match cache has unsaved results since last persist.
-     local_match_cache_dirty: bool,
-     /// Last time the match cache was written to disk (throttled save).
-     local_match_cache_last_saved: Instant,
      pub cloud_disk_fetch_rx: Option<Receiver<CloudDiskFetchResult>>,
     pub cloud_disk_loading: bool,
     pub cloud_upload_rx: Option<Receiver<CloudUploadEvent>>,
@@ -4368,15 +4354,12 @@ cloud_song_ids: HashSet::new(),
 
              downloaded_songs: HashMap::new(),
             current_user_id: None,
-             local_match_cache: HashMap::new(),
              local_match_started: HashSet::new(),
              local_match_rx: None,
              local_match_loading: false,
              local_match_total: 0,
              local_match_done: 0,
              local_match_manual: false,
-             local_match_cache_dirty: false,
-             local_match_cache_last_saved: Instant::now(),
              scrobble_start_time: None,
              scrobble_online_song_id: None,
             cloud_disk_fetch_rx: None,
@@ -4602,7 +4585,6 @@ cover_cache_dir,
         app.local_library.rebuild_visible(&flags);
         app.rebuild_local_copy_index();
         app.load_downloaded_songs();
-        app.load_local_match_cache();
         for dir in &app.home_sidebar.local_dirs {
             let p = std::path::Path::new(dir);
             if p.is_dir() {
@@ -7675,32 +7657,6 @@ async fn play_queue_index(&mut self, index: usize, announce: bool) {
                 .await
                 .map(|(sid, cover, name, artist, album)| (sid, cover, name, artist, album));
             let online_song_id = online_match.as_ref().map(|m| m.0.clone());
-            // Write back a fresh live match so the local list row stays consistent
-            // with the playing bar (cached match drives the row's ☁️/❤️ markers).
-            if let Some(sid) = &online_song_id {
-                if let Some(local) = self
-                    .local_library
-                    .library
-                    .tracks
-                    .iter()
-                    .find(|t| t.song_id == track.song_id)
-                {
-                    let valid = self
-                        .local_match_cache
-                        .get(&track.song_id)
-                        .is_some_and(|e| e.mtime == local.mtime && e.matched.as_deref() == Some(sid.as_str()));
-                    if !valid {
-                        self.local_match_cache.insert(
-                            track.song_id.clone(),
-                            LocalMatchCacheEntry {
-                                mtime: local.mtime,
-                                matched: Some(sid.clone()),
-                            },
-                        );
-                        self.local_match_cache_dirty = true;
-                    }
-                }
-            }
             self.scrobble_online_song_id = online_song_id.clone();
             self.play_local_queue_index(index, track, announce, online_match).await;
             return;
@@ -9136,19 +9092,11 @@ Err(err) => {
             || self.has_downloaded_copy(title, artist, duration_ms, album)
     }
 
-    /// Resolve a local library track to its online Netease song_id via the
-    /// background `match_local_track_online` cache (same matching as I / Alt+I).
-    /// Returns `None` while the match is pending, when no match was found, or
-    /// when the file's mtime changed since it was matched (stale cache entry).
+    /// Resolve a local library track to its online Netease song_id embedded in
+    /// the file's metadata (same matching as I / Alt+I).
+    /// Returns `None` when the file carries no song id.
     pub fn local_track_matched_song_id(&self, track: &crate::local_library::LocalTrack) -> Option<String> {
-        if let Some(id) = &track.online_song_id {
-            return Some(id.clone());
-        }
-        let entry = self.local_match_cache.get(&track.song_id)?;
-        if entry.mtime != track.mtime {
-            return None;
-        }
-        entry.matched.clone()
+        track.online_song_id.clone()
     }
 
     /// Per-track (liked, cloud, downloaded) flags aligned with a playlist track
@@ -9207,11 +9155,8 @@ Err(err) => {
             .tracks
             .iter()
             .filter(|t| {
-                let cached = self
-                    .local_match_cache
-                    .get(&t.song_id)
-                    .is_some_and(|entry| entry.mtime == t.mtime);
-                !cached && !self.local_match_started.contains(&t.song_id)
+                let has_id = t.online_song_id.is_some();
+                !has_id && !self.local_match_started.contains(&t.song_id)
             })
             .map(|t| {
                 (
@@ -9315,8 +9260,7 @@ Err(err) => {
                         self.local_match_started.remove(&result.key);
                         continue;
                     }
-                    let mtime;
-                    if let Some(sid) = result.song_id.clone() {
+                    if let Some(sid) = result.song_id {
                         if let Some(track) = self
                             .local_library
                             .library
@@ -9324,40 +9268,15 @@ Err(err) => {
                             .iter_mut()
                             .find(|t| t.song_id == result.key)
                         {
-                            mtime = track.mtime;
                             if track.online_song_id.as_deref() != Some(sid.as_str()) {
                                 let path = track.file_path.clone();
                                 let _ = crate::data::metadata::write_song_id(&path, &sid);
-                                track.online_song_id = Some(sid.clone());
+                                track.online_song_id = Some(sid);
                             }
-                        } else {
-                            mtime = 0;
                         }
-                    } else {
-                        mtime = self
-                            .local_library
-                            .library
-                            .tracks
-                            .iter()
-                            .find(|t| t.song_id == result.key)
-                            .map(|t| t.mtime)
-                            .unwrap_or(0);
                     }
-                    self.local_match_cache.insert(
-                        result.key,
-                        LocalMatchCacheEntry {
-                            mtime,
-                            matched: result.song_id,
-                        },
-                    );
-                    self.local_match_cache_dirty = true;
                 }
                 Err(TryRecvError::Empty) => {
-                    if self.local_match_cache_dirty
-                        && self.local_match_cache_last_saved.elapsed() >= Duration::from_secs(2)
-                    {
-                        self.persist_local_match_cache();
-                    }
                     self.local_match_rx = Some(rx);
                     return;
                 }
@@ -9372,7 +9291,6 @@ Err(err) => {
                             self.local_match_total
                         ));
                     }
-                    self.persist_local_match_cache();
                     return;
                 }
             }
@@ -9413,47 +9331,6 @@ Err(err) => {
         }
     }
 
-    fn local_match_cache_path(&self) -> std::path::PathBuf {
-        let root = resolve_cache_root(&self.config);
-        match &self.current_user_id {
-            Some(uid) => root.join("users").join(uid).join("local_match_cache.json"),
-            None => root.join("local_match_cache.json"),
-        }
-    }
-
-    fn load_local_match_cache(&mut self) {
-        self.local_match_cache.clear();
-        let path = self.local_match_cache_path();
-        let Ok(data) = std::fs::read(&path) else {
-            return;
-        };
-        let Ok(entries) =
-            serde_json::from_str::<HashMap<String, LocalMatchCacheEntry>>(&String::from_utf8_lossy(&data))
-        else {
-            return;
-        };
-        self.local_match_cache = entries;
-    }
-
-    fn persist_local_match_cache(&mut self) {
-        self.persist_local_match_cache_impl(false);
-    }
-
-    /// `force` = true 时无视 `local_match_cache_dirty` 一律写盘（登出/切换用户时保证最近数据不丢）。
-    fn persist_local_match_cache_impl(&mut self, force: bool) {
-        if !force && !self.local_match_cache_dirty {
-            return;
-        }
-        match serde_json::to_string(&self.local_match_cache) {
-            Ok(data) => {
-                let _ = std::fs::write(self.local_match_cache_path(), data);
-                self.local_match_cache_dirty = false;
-                self.local_match_cache_last_saved = Instant::now();
-            }
-            Err(err) => eprintln!("[CNMPlayer] failed to serialize local match cache: {err}"),
-        }
-    }
-
     /// 若 `users/{uid}/` 下不存在某用户级缓存文件，但全局旧路径存在，则一次性迁移到用户目录。
     fn migrate_legacy_cache_file(&self, root: &std::path::Path, uid: &str, name: &str) {
         let user_file = root.join("users").join(uid).join(name);
@@ -9480,13 +9357,9 @@ Err(err) => {
         let _ = std::fs::create_dir_all(&user_dir);
 
         // 升级迁移：旧全局缓存首次进入某用户目录时复制过去。
-        self.migrate_legacy_cache_file(&root, uid, "local_match_cache.json");
         self.migrate_legacy_cache_file(&root, uid, "downloaded_songs.json");
 
         self.current_user_id = Some(uid.to_string());
-
-        self.local_match_cache.clear();
-        self.load_local_match_cache();
 
         self.downloaded_songs.clear();
         self.load_downloaded_songs();
@@ -9517,15 +9390,12 @@ Err(err) => {
         let user_dir = root.join("users").join(&uid);
         let _ = std::fs::create_dir_all(&user_dir);
 
-        self.persist_local_match_cache_impl(true);
         self.save_downloaded_songs();
         if let Ok(data) = serde_json::to_string(&self.config.home_pinned) {
             let _ = std::fs::write(user_dir.join("home_pinned.json"), data);
         }
 
         self.current_user_id = None;
-        self.local_match_cache.clear();
-        self.local_match_cache_dirty = false;
         self.downloaded_songs.clear();
         self.config.home_pinned = Vec::new();
         self.rich_lyrics_overrides.clear();
@@ -9779,51 +9649,14 @@ async fn match_local_track_online_by_id(
     /// and scoring results. Returns (online_id, cover_url, title, artist, album) if a good match
     /// is found.
     pub(crate) async fn match_local_track_online(&mut self, track: &PlaybackTrack) -> Option<(String, Option<String>, String, String, String)> {
-        // 1. Cache-first: the local list row's ☁️/❤️ markers come from
-        // `local_match_cache`, so prefer a valid cached match to keep play-time,
-        // collapsed-bar, fullscreen and detail views consistent with the list.
+        // 1. File-metadata id (MusicBrainzRecordingId / online_song_id) is the
+        // authoritative match source; an invalid id is a clean no-match.
         let local_track = self
             .local_library
             .library
             .tracks
             .iter()
             .find(|t| t.song_id == track.song_id);
-        if let Some(lt) = local_track {
-            if let Some(entry) = self.local_match_cache.get(&lt.song_id) {
-                if entry.mtime == lt.mtime {
-                    if let Some(online_id) = &entry.matched {
-                        // Best-effort enrich from online detail; fall back to cached id alone.
-                        if let Ok(resp) = self.api.song_detail(online_id).await {
-                            if response_code(&resp) == 200 {
-                                if let Some(name) = resp.body.pointer("/songs/0/name").and_then(|v| v.as_str()) {
-                                    let artist = resp
-                                        .body
-                                        .pointer("/songs/0/artists")
-                                        .and_then(|v| v.as_array())
-                                        .map(|arr| arr.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect::<Vec<_>>().join(" / "))
-                                        .unwrap_or_else(|| track.artist.clone());
-                                    let album = resp
-                                        .body
-                                        .pointer("/songs/0/album/name")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| track.album.clone());
-                                    let cover = resp
-                                        .body
-                                        .pointer("/songs/0/al/picUrl")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string)
-                                        .or_else(|| resp.body.pointer("/songs/0/album/picUrl").and_then(|v| v.as_str()).map(str::to_string));
-                                    return Some((online_id.clone(), cover, name.to_string(), artist, album));
-                                }
-                            }
-                        }
-                        return Some((online_id.clone(), None, track.title.clone(), track.artist.clone(), track.album.clone()));
-                    }
-                }
-            }
-        }
-        // 2. Embedded `song_id` tag: authoritative; an invalid id is a clean no-match.
         if let Some(lt) = local_track {
             if let Some(id) = &lt.online_song_id {
                 return match Self::match_local_track_online_by_id(&mut self.api, id).await {
@@ -9832,7 +9665,7 @@ async fn match_local_track_online_by_id(
                 };
             }
         }
-        // 3. No id and no cache: search, then persist the matched id back to the file.
+        // 2. No id in the file: search, then persist the matched id back to the file.
         let matched = Self::match_local_track_online_free(
             &mut self.api,
             &track.title,
@@ -14155,7 +13988,6 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
 
     pub fn persist_playback_memory_on_exit(&mut self) {
         self.persist_playback_memory();
-        self.persist_local_match_cache();
     }
 
     fn clear_playback_memory(&self) {
@@ -15615,8 +15447,6 @@ self.queue_lock().tracks.clear();
                     .library
                     .tracks
                     .retain(|t| t.file_path != *path);
-                self.local_match_cache.remove(&song_id);
-                self.local_match_cache_dirty = true;
             }
 
             let is_playing = self
@@ -15682,8 +15512,6 @@ self.queue_lock().tracks.clear();
         self.local_library
             .library
             .remove_cache_entry(&file_path);
-        self.local_match_cache.remove(&song_id);
-        self.local_match_cache_dirty = true;
         let flags = self.local_sort_flags();
         self.local_library.rebuild_visible(&flags);
         self.rebuild_local_copy_index();
@@ -17526,7 +17354,7 @@ fn tick_cloud_upload(&mut self) {
     /// 听歌识曲结果页 O 键：主播放器播放本地文件时，把识别到歌曲的元数据
     /// （标题/歌手/专辑/歌词/封面）直达 SaveConfirm 弹窗写入该本地文件。
     /// 识别结果即元数据来源，跳过 SourceSelect/Fetching；确认后由
-    /// confirm_save_metadata 更新 local_match_cache/本地库列表等缓存。
+    /// confirm_save_metadata 更新本地库列表等缓存。
     pub async fn start_recognize_save_metadata(&mut self) {
         let Some(res) = self.recognition.result.clone() else {
             return;
@@ -17993,16 +17821,8 @@ fn tick_cloud_upload(&mut self) {
                         .iter_mut()
                         .find(|t| t.file_path == info.path)
                     {
-                        if let Some(mtime) = crate::local_library::get_mtime(&info.path) {
-                            self.local_match_cache.insert(
-                                track.song_id.clone(),
-                                LocalMatchCacheEntry {
-                                    mtime,
-                                    matched: Some(id),
-                                },
-                            );
-                            track.mtime = mtime;
-                            self.local_match_cache_dirty = true;
+                        if track.online_song_id.as_deref() != Some(id.as_str()) {
+                            track.online_song_id = Some(id);
                         }
                     }
                 }
