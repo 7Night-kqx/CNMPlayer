@@ -57,10 +57,10 @@ pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) {
     let content = if input.trim().is_empty() {
         match app.config.language {
             Language::Zh => {
-                "请输入搜索内容（后缀 @single/@album/@list，或仅输入 @author）".to_string()
+                "请输入搜索内容（后缀 @single/@album/@list/@id，或仅输入 @author）".to_string()
             }
             Language::En => {
-                "Type to search (suffix @single/@album/@list, or only @author)".to_string()
+                "Type to search (suffix @single/@album/@list/@id, or only @author)".to_string()
             }
         }
     } else {

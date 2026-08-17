@@ -119,7 +119,7 @@ fn draw_result_panel(frame: &mut Frame, app: &mut App, area: Rect) {
                 app.config.keybind_list_add_to_queue.as_str(),
             ),
             ("Esc 返回", "Esc back", "Esc"),
-            ("后缀", "Suffix", "@single/@album/@list"),
+            ("后缀", "Suffix", "@single/@album/@list/@id"),
         ];
         render_key_hint(frame, app, hint_rect, &items);
     }

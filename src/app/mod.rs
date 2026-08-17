@@ -1503,6 +1503,7 @@ pub struct SearchItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchFilter {
     Single,
+    SongId,
     Album,
     Author,
     Playlist,
@@ -1512,6 +1513,7 @@ impl SearchFilter {
     fn search_type(self) -> i32 {
         match self {
             Self::Single => 1,
+            Self::SongId => 1,
             Self::Album => 10,
             Self::Author => 100,
             Self::Playlist => 1000,
@@ -1521,6 +1523,7 @@ impl SearchFilter {
     fn display_name(self) -> &'static str {
         match self {
             Self::Single => "单曲",
+            Self::SongId => "单曲",
             Self::Album => "专辑",
             Self::Author => "作者",
             Self::Playlist => "歌单",
@@ -8714,7 +8717,10 @@ Err(err) => {
     }
 
     async fn play_focused_search_track(&mut self) {
-        if self.search.filter != SearchFilter::Single {
+        if !matches!(
+            self.search.filter,
+            SearchFilter::Single | SearchFilter::SongId
+        ) {
             self.set_runtime_status(self.lang_text(
                 "仅“单曲”搜索结果支持直接播放",
                 "Only 'Single' search results support direct playback",
@@ -9012,6 +9018,7 @@ Err(err) => {
     async fn activate_focused_search_result(&mut self) {
         match self.search.filter {
             SearchFilter::Single => self.play_focused_search_track().await,
+            SearchFilter::SongId => self.play_focused_search_track().await,
             SearchFilter::Album => self.open_focused_search_album().await,
             SearchFilter::Author => self.open_focused_search_author().await,
             SearchFilter::Playlist => self.open_focused_search_playlist().await,
@@ -11311,7 +11318,7 @@ async fn match_local_track_online_free_checked(
             return;
         }
         if keybind_matches(&self.config.keybind_toggle_like_list_row, key) {
-            if self.search.filter == SearchFilter::Single {
+            if matches!(self.search.filter, SearchFilter::Single | SearchFilter::SongId) {
                 if let Some(item) = self.search.results.get(self.search.focused_idx) {
                     if let Some(song_id) = item.song_id.clone() {
                         self.toggle_like_song_id(song_id).await;
@@ -11362,7 +11369,7 @@ async fn match_local_track_online_free_checked(
                 if !keybind_matches(&self.config.keybind_list_next_up, key) {
                     return;
                 }
-                if self.search.filter == SearchFilter::Single {
+                if matches!(self.search.filter, SearchFilter::Single | SearchFilter::SongId) {
                     if let Some(item) = self.search.results.get(self.search.focused_idx) {
                         if let Some(track) = PlaybackTrack::from_search_item(item) {
                             self.toggle_next_up(track);
@@ -11374,7 +11381,7 @@ async fn match_local_track_online_free_checked(
                 if !keybind_matches(&self.config.keybind_list_add_to_queue, key) {
                     return;
                 }
-                if self.search.filter == SearchFilter::Single {
+                if matches!(self.search.filter, SearchFilter::Single | SearchFilter::SongId) {
                     if let Some(item) = self.search.results.get(self.search.focused_idx) {
                         if let Some(track) = PlaybackTrack::from_search_item(item) {
                             self.add_track_to_queue(track);
@@ -18654,6 +18661,33 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
         self.search.next_offset = 0;
         self.search.has_more = true;
 
+        if filter == SearchFilter::SongId {
+            let response = self.api.song_detail(&keywords).await?;
+            let code = response_code(&response);
+            if code != 200 {
+                return Err(anyhow!(
+                    "请求失败({}): {}",
+                    code,
+                    response_message(&response)
+                ));
+            }
+            self.search.has_more = false;
+            let items = response
+                .body
+                .pointer("/songs")
+                .and_then(|v| v.as_array())
+                .map(|a| parse_song_items(a))
+                .unwrap_or_default();
+            let count = items.len();
+            self.search.set_results(items);
+            self.search.status_line =
+                format!("{} 搜索完成，共 {} 条", filter.display_name(), count);
+            let _ = self
+                .refresh_liked_song_cache_if_stale(LIKED_SONG_REFRESH_ON_OPEN)
+                .await;
+            return Ok(());
+        }
+
         let response = if followed_author_query {
             self.api.artist_sublist(SEARCH_RESULT_PAGE_SIZE, 0).await?
         } else {
@@ -18699,6 +18733,9 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
         let (keywords, filter) = parse_search_input(&self.search.query);
         let followed_author_query = is_followed_author_query(&keywords, filter);
         if keywords.is_empty() && !followed_author_query {
+            return Ok(0);
+        }
+        if filter == SearchFilter::SongId {
             return Ok(0);
         }
 
@@ -19702,6 +19739,7 @@ fn parse_search_input(raw: &str) -> (String, SearchFilter) {
 
     for (suffix, filter) in [
         ("@single", SearchFilter::Single),
+        ("@id", SearchFilter::SongId),
         ("@album", SearchFilter::Album),
         ("@author", SearchFilter::Author),
         ("@artist", SearchFilter::Author),
@@ -19814,6 +19852,7 @@ pub(crate) fn parse_search_items(response: &ApiResponse, filter: SearchFilter) -
             .and_then(|value| value.as_array())
             .map(|items| parse_song_items(items))
             .unwrap_or_default(),
+        SearchFilter::SongId => Vec::new(),
         SearchFilter::Album => result
             .get("albums")
             .and_then(|value| value.as_array())
