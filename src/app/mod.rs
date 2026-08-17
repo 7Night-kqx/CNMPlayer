@@ -17398,6 +17398,7 @@ fn tick_cloud_upload(&mut self) {
         self.save_metadata_target = Some(now);
         self.save_metadata_matched_online_id = Some(res.song_id);
         let file_song_id = crate::data::metadata::read_song_id(&path);
+        let file_has_netease = crate::data::metadata::file_has_netease_comment(&path);
         let matched_song_id = self.save_metadata_matched_online_id.clone();
         self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
             path,
@@ -17408,6 +17409,7 @@ fn tick_cloud_upload(&mut self) {
             file_has_cover,
             file_has_lyrics,
             file_has_trans,
+            file_has_netease,
             file_cover,
             file_song_id,
             matched_title: res.song_name,
@@ -17641,6 +17643,7 @@ fn tick_cloud_upload(&mut self) {
                 let file_cover = file_meta.as_ref().and_then(|m| m.cover.clone());
                 let default_sel = self.config.save_selections.clone();
                 let file_song_id = crate::data::metadata::read_song_id(&path);
+                let file_has_netease = crate::data::metadata::file_has_netease_comment(&path);
                 let matched_song_id = self.save_metadata_matched_online_id.clone();
                 self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
                     path,
@@ -17651,6 +17654,7 @@ fn tick_cloud_upload(&mut self) {
                     file_has_cover,
                     file_has_lyrics,
                     file_has_trans,
+                    file_has_netease,
                     file_cover,
                     file_song_id,
                     matched_title: result.title.unwrap_or_default(),
@@ -17709,6 +17713,7 @@ fn tick_cloud_upload(&mut self) {
             None => None,
         };
         let file_song_id = crate::data::metadata::read_song_id(&path);
+        let file_has_netease = crate::data::metadata::file_has_netease_comment(&path);
         let matched_song_id = self.save_metadata_matched_online_id.clone();
         self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
             path,
@@ -17719,6 +17724,7 @@ fn tick_cloud_upload(&mut self) {
             file_has_cover,
             file_has_lyrics,
             file_has_trans,
+            file_has_netease,
             file_cover,
             file_song_id,
             matched_title: picked.title.unwrap_or_default(),
@@ -17778,12 +17784,13 @@ fn tick_cloud_upload(&mut self) {
                     }
                 }
                 7 => info.selections.song_id = !info.selections.song_id,
+                8 => info.selections.netease_mark = !info.selections.netease_mark,
                 _ => {}
             }
         }
     }
 
-    fn confirm_save_metadata(&mut self) {
+    async fn confirm_save_metadata(&mut self) {
         let matched_online_id = self.save_metadata_matched_online_id.take();
         self.save_metadata_picked_item = None;
         let Some(info) = self.save_metadata_pending_save.take() else {
@@ -17807,8 +17814,16 @@ fn tick_cloud_upload(&mut self) {
         } else {
             None
         };
+        let netease_comment = if info.selections.netease_mark {
+            match &matched_online_id {
+                Some(id) => self.build_netease_comment_for_song(id, &info.path).await,
+                None => None,
+            }
+        } else {
+            None
+        };
         match crate::data::metadata::save_metadata_to_file(
-            &info.path, title, artist, album, date, cover, lyrics, include_trans, song_id,
+            &info.path, title, artist, album, date, cover, lyrics, include_trans, song_id, netease_comment.as_deref(),
         ) {
             Ok(()) => {
                 self.set_toast(format!("已保存元数据 / Metadata saved"));
@@ -17864,6 +17879,120 @@ fn tick_cloud_upload(&mut self) {
         let _ = self.config.save();
         self.save_metadata_direct = false;
         self.save_metadata_active = false;
+    }
+
+    /// 抓取歌曲详情与流信息，构建完整网易云 163 key comment。
+    /// 返回 `163 key(Don't modify):<base64>` 字符串；失败时返回 None（不写入 comment）。
+    async fn build_netease_comment_for_song(&mut self, song_id: &str, path: &std::path::Path) -> Option<String> {
+        let detail = self.api.song_detail(song_id).await.ok()?;
+        let song = detail.body.pointer("/songs/0")?;
+
+        let music_id = song
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(song_id.parse().ok()?);
+        let music_name = song.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let artist: Vec<serde_json::Value> = song
+            .get("ar")
+            .or_else(|| song.get("artists"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|ar| {
+                        serde_json::json!([
+                            ar.get("name").and_then(|n| n.as_str()).unwrap_or(""),
+                            ar.get("id").and_then(|i| i.as_i64()).unwrap_or(0),
+                        ])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let album_obj = song.get("album").or_else(|| song.get("al"));
+        let album_id = album_obj
+            .and_then(|a| a.get("id").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        let album = album_obj
+            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let album_pic_doc_id = album_obj
+            .and_then(|a| a.get("pic").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        let album_pic = song
+            .get("al")
+            .and_then(|a| a.get("picUrl").and_then(|v| v.as_str()))
+            .or_else(|| {
+                song.get("album")
+                    .and_then(|a| a.get("picUrl").and_then(|v| v.as_str()))
+            })
+            .unwrap_or("")
+            .replace("http://", "https://")
+            .to_string();
+        let duration = song.get("dt").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mv_id = song.get("mv").and_then(|v| v.as_i64()).unwrap_or(0);
+        let alias: Vec<String> = song
+            .get("alias")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let trans_names: Vec<String> = song
+            .get("transNames")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+
+        // 流信息（bitrate / mp3DocId / format），尽力获取，失败用默认/扩展名兜底。
+        let mut bitrate: i64 = 0;
+        let mut mp3_doc_id = String::new();
+        let mut format = String::new();
+        if let Ok(stream) = self.api.song_url(song_id).await {
+            if let Some(entry) = stream.body.pointer("/data/0") {
+                bitrate = entry.get("br").and_then(|v| v.as_i64()).unwrap_or(0);
+                mp3_doc_id = entry
+                    .get("md5")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        entry
+                            .get("dfsId")
+                            .and_then(|v| v.as_i64())
+                            .map(|v| v.to_string())
+                    })
+                    .or_else(|| entry.get("mp3DocId").and_then(|v| v.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                format = entry
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+            }
+        }
+        if format.is_empty() {
+            format = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+        }
+
+        let payload = format!(
+            "{{\"musicId\":{},\"musicName\":{},\"artist\":{},\"albumId\":{},\"album\":{},\"albumPicDocId\":{},\"albumPic\":{},\"bitrate\":{},\"mp3DocId\":{},\"duration\":{},\"mvId\":{},\"alias\":{},\"transNames\":{},\"format\":{}}}",
+            music_id,
+            serde_json::to_string(&music_name).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(&artist).unwrap_or_else(|_| "[]".to_string()),
+            album_id,
+            serde_json::to_string(&album).unwrap_or_else(|_| "\"\"".to_string()),
+            album_pic_doc_id,
+            serde_json::to_string(&album_pic).unwrap_or_else(|_| "\"\"".to_string()),
+            bitrate,
+            serde_json::to_string(&mp3_doc_id).unwrap_or_else(|_| "\"\"".to_string()),
+            duration,
+            mv_id,
+            serde_json::to_string(&alias).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&trans_names).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&format).unwrap_or_else(|_| "\"\"".to_string()),
+        );
+        crate::data::metadata::build_netease_comment(&payload)
     }
 
     async fn handle_save_metadata_key(&mut self, key: KeyEvent) {
@@ -17958,19 +18087,19 @@ fn tick_cloud_upload(&mut self) {
                 }
                 KeyCode::Up | KeyCode::BackTab => {
                     if let Some(info) = self.save_metadata_pending_save.as_mut() {
-                        info.focus = if info.focus == 0 { 7 } else { info.focus - 1 };
+                        info.focus = if info.focus == 0 { 8 } else { info.focus - 1 };
                     }
                 }
                 KeyCode::Down | KeyCode::Tab => {
                     if let Some(info) = self.save_metadata_pending_save.as_mut() {
-                        info.focus = (info.focus + 1) % 8;
+                        info.focus = (info.focus + 1) % 9;
                     }
                 }
                 KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     if matches!(key.code, KeyCode::Char(' ') | KeyCode::Tab) {
                         self.toggle_save_metadata_field();
                     } else {
-                        self.confirm_save_metadata();
+                        self.confirm_save_metadata().await;
                     }
                 }
                 _ => {}

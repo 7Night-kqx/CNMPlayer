@@ -280,9 +280,15 @@ pub struct SaveSelections {
     pub include_trans: bool,
     #[serde(default = "default_save_song_id")]
     pub song_id: bool,
+    #[serde(default = "default_save_netease_mark")]
+    pub netease_mark: bool,
 }
 
 fn default_save_song_id() -> bool {
+    true
+}
+
+fn default_save_netease_mark() -> bool {
     true
 }
 
@@ -297,6 +303,7 @@ impl Default for SaveSelections {
             cover: true,
             include_trans: false,
             song_id: true,
+            netease_mark: true,
         }
     }
 }
@@ -311,6 +318,7 @@ impl SaveSelections {
             || self.cover
             || self.include_trans
             || self.song_id
+            || self.netease_mark
     }
 }
 
@@ -324,6 +332,7 @@ pub struct PendingSaveInfo {
     pub file_has_cover: bool,
     pub file_has_lyrics: bool,
     pub file_has_trans: bool,
+    pub file_has_netease: bool,
     pub file_cover: Option<Arc<Vec<u8>>>,
     pub file_song_id: Option<String>,
     pub matched_title: String,

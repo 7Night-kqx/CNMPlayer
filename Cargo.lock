@@ -532,6 +532,7 @@ dependencies = [
 name = "cnmplayer"
 version = "0.4.0"
 dependencies = [
+ "aes",
  "alsa",
  "anyhow",
  "base64",
@@ -539,6 +540,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "directories",
+ "ecb",
  "env_logger",
  "futures",
  "image",

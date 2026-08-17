@@ -30,6 +30,8 @@ unicode-width = "0.2"
 rodio = { version = "0.22", default-features = false, features = ["playback", "symphonia"] }
 lofty = "0.24"
 base64 = "0.22"
+aes = "0.8"
+ecb = { version = "0.1", features = ["alloc"] }
 ureq = { version = "3", features = ["json"] }
 chromaprint = "0.2"
 

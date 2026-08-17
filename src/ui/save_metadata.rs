@@ -320,7 +320,8 @@ fn draw_save_confirm(frame: &mut Frame, app: &mut App, size: Rect) {
                 4 => info.selections.lyrics,
                 5 => info.selections.cover,
                 6 => info.selections.include_trans,
-                _ => info.selections.song_id,
+                7 => info.selections.song_id,
+                _ => info.selections.netease_mark,
             };
             let selected = if $idx == 4 { selected || info.selections.include_trans } else { selected };
             let focused = $idx == info.focus;
@@ -361,6 +362,9 @@ fn draw_save_confirm(frame: &mut Frame, app: &mut App, size: Rect) {
         Some(if info.file_has_trans { "✓".into() } else { "—".into() }),
         Some(if info.matched_lyrics.as_deref().is_some_and(crate::data::metadata::lyrics_have_trans) { "✓".into() } else { "—".into() }));
     row!(7, "ID", info.file_song_id.clone(), info.matched_song_id.clone());
+    row!(8, "Netease",
+        Some(if info.file_has_netease { "✓".into() } else { "—".into() }),
+        Some(if info.selections.song_id { "✓".into() } else { "—".into() }));
 
     let prompt = format!(
         " {} ",

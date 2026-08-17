@@ -2,8 +2,9 @@ use crate::app::state::{LyricLine, TrackMetadata};
 use anyhow::Result;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
+use lofty::ogg::VorbisComments;
 use lofty::picture::{Picture, PictureType};
-use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagItem};
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -11,6 +12,60 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_LOCAL_COVER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 网易云客户端写入本地文件的「163 key」加密标识（存于 Comment 字段）。
+/// 格式：`163 key(Don't modify):<base64>`，AES-128-ECB，固定密钥（早已公开）。
+const NETEASE_163_KEY: [u8; 16] = *b"#14ljk_!\\]&0U<'(";
+const NETEASE_163_PREFIX: &str = "163 key(Don't modify):";
+
+fn aes128_ecb_decrypt(data: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
+    use aes::cipher::{BlockDecryptMut, KeyInit};
+    use aes::cipher::block_padding::Pkcs7;
+    let mut buf = data.to_vec();
+    let cipher = ecb::Decryptor::<aes::Aes128>::new(key.into());
+    cipher
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .ok()
+        .map(|slice| slice.to_vec())
+}
+
+fn aes128_ecb_encrypt(data: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
+    use aes::cipher::{BlockEncryptMut, KeyInit};
+    use aes::cipher::block_padding::Pkcs7;
+    let padded_len = data.len().div_ceil(16) * 16 + 16;
+    let mut buf = vec![0u8; padded_len];
+    buf[..data.len()].copy_from_slice(data);
+    let cipher = ecb::Encryptor::<aes::Aes128>::new(key.into());
+    let n = cipher
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+        .ok()?
+        .len();
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// 从 lofty 的 Comment 项中提取网易云 163 key 的密文（base64）。
+fn netease_163_base64_from_tag(tag: &Tag) -> Option<String> {
+    tag.items().find_map(|item| {
+        if item.key() != ItemKey::Comment {
+            return None;
+        }
+        let text = item.value().text()?;
+        let text = text.trim();
+        text.strip_prefix(NETEASE_163_PREFIX).map(str::to_string)
+    })
+}
+
+/// 本地文件 comment 中是否含网易云 163 key 数据。
+pub fn file_has_netease_comment(path: &Path) -> bool {
+    let Ok(tagged) = lofty::read_from_path(path) else {
+        return false;
+    };
+    let Some(tag) = tagged.primary_tag() else {
+        return false;
+    };
+    netease_163_base64_from_tag(tag).is_some()
+}
 
 pub fn purge_invalid_language_items(tag: &mut Tag) {
     for key in [ItemKey::Lyrics, ItemKey::UnsyncLyrics, ItemKey::Comment] {
@@ -121,19 +176,39 @@ pub fn read_composers(path: &Path) -> Vec<String> {
 /// 读取本地文件元数据中的网易云歌曲 ID（存于 MusicBrainzRecordingId 字段）。
 /// 网易云 song id 是纯数字，故仅当该字段全为 ASCII 数字时才视为 ID，
 /// 避免误读真实元数据（如真实 MusicBrainz ID 是 UUID）。
+/// 若无该字段，回退解密文件 Comment 中的 163 key 取 `musicId`。
 pub fn read_song_id(path: &Path) -> Option<String> {
     let Ok(tagged) = lofty::read_from_path(path) else {
         return None;
     };
     let tag = tagged.primary_tag()?;
-    let value = tag
-        .get_string(ItemKey::MusicBrainzRecordingId)?
-        .trim()
-        .to_string();
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        None
+    if let Some(value) = tag
+        .get_string(ItemKey::MusicBrainzRecordingId)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(value.to_string());
+    }
+    netease_id_from_163_tag(tag)
+}
+
+/// 解密 Comment 中网易云 163 key，返回 `musicId`（纯数字）。
+pub fn netease_id_from_163_tag(tag: &Tag) -> Option<String> {
+    let b64 = netease_163_base64_from_tag(tag)?;
+    use base64::Engine;
+    let ct = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let pt = aes128_ecb_decrypt(&ct, &NETEASE_163_KEY)?;
+    let text = String::from_utf8_lossy(&pt);
+    // 明文形如 `music:{...}`，取 musicId。
+    let json = text.strip_prefix("music:").unwrap_or(&text);
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let id = value.get("musicId")?;
+    let id = id.as_i64().map(|v| v.to_string()).or_else(|| id.as_str().map(str::to_string))?;
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        Some(id)
     } else {
-        Some(value)
+        None
     }
 }
 
@@ -154,6 +229,19 @@ pub fn write_song_id(path: &Path, song_id: &str) -> anyhow::Result<()> {
     ));
     tagged.save_to_path(path, WriteOptions::default())?;
     Ok(())
+}
+
+/// 构建网易云 163 key comment 值：`music:{...}` → AES-128-ECB → base64。
+/// `payload` 应为形如 `{"musicId":..., ...}` 的 JSON 对象。
+pub fn build_netease_comment(json: &str) -> Option<String> {
+    use base64::Engine;
+    let mut json = json.to_string();
+    if !json.starts_with("music:") {
+        json = format!("music:{}", json);
+    }
+    let ct = aes128_ecb_encrypt(json.as_bytes(), &NETEASE_163_KEY)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
+    Some(format!("{}{}", NETEASE_163_PREFIX, b64))
 }
 
 fn read_embedded_cover(tagged: &TaggedFile) -> Option<(Vec<u8>, u64)> {
@@ -532,9 +620,16 @@ pub fn save_metadata_to_file(
     lyrics: Option<&[LyricLine]>,
     include_trans: bool,
     song_id: Option<&str>,
+    netease_comment: Option<&str>,
 ) -> Result<()> {
     // eprintln!("[DEBUG] save_metadata_to_file: path={:?}, title={:?}, artist={:?}, album={:?}, date={:?}, cover={}, lyrics={}",
     //     path, title, artist, album, date, cover.is_some(), lyrics.is_some());
+    // FLAC 走格式专用 VorbisComments 写分支以写出官方小写 `comment`（通用 Tag 写回会固定大写 "COMMENT"）。
+    let is_flac = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("flac"))
+        .unwrap_or(false);
     let mut tagged = lofty::read_from_path(path)?;
     let tag = tagged.primary_tag_mut().ok_or_else(|| anyhow::anyhow!("no tag found"))?;
 
@@ -608,7 +703,68 @@ pub fn save_metadata_to_file(
         }
     }
 
+    // flac 专用：把保留的非 163 comment 与新 163 comment 暂存，稍后写入小写 `comment`。
+    let mut flac_comment: Option<String> = None;
+    let mut flac_kept_comments: Vec<String> = Vec::new();
+
+    if let Some(comment) = netease_comment {
+        if !comment.is_empty() {
+            // 仅保留非 163 key 的既有 comment，移除旧的 163 key comment。
+            let kept = tag
+                .take(ItemKey::Comment)
+                .filter(|item| {
+                    item.value()
+                        .text()
+                        .map(|t| !t.trim().starts_with(NETEASE_163_PREFIX))
+                        .unwrap_or(true)
+                })
+                .collect::<Vec<_>>();
+            if is_flac {
+                flac_comment = Some(comment.to_string());
+                for item in kept {
+                    if let Some(t) = item.value().text() {
+                        flac_kept_comments.push(t.to_string());
+                    }
+                }
+            } else {
+                for item in kept {
+                    tag.insert_unchecked(item);
+                }
+                tag.insert_unchecked(TagItem::new(
+                    ItemKey::Comment,
+                    ItemValue::Text(comment.to_string()),
+                ));
+            }
+        }
+    }
+
     purge_invalid_language_items(tag);
+
+    if is_flac && flac_comment.is_some() {
+        // flac 专用：把主 tag 转为 VorbisComments，写出与官方一致的小写 `comment` 一次写回。
+        // 通用 Tag 的 ItemKey::Comment 写回会经 map_key 固定映射大写 "COMMENT"，与官方小写
+        // `comment` 并存造成重复（见 Ava Max - Salt.flac）。此处从 tagged 移除主 tag 并整体转换，
+        // 其余字段（title/artist/album/date/cover/lyrics/song_id）经 From<Tag> 合并保留。
+        let primary = tagged
+            .remove(TagType::VorbisComments)
+            .ok_or_else(|| anyhow::anyhow!("no vorbis comments tag"))?;
+        let mut vorbis: VorbisComments = primary.into();
+        // 清掉所有既有 comment（大小写不敏感），再写回非 163 的保留项与新的 163 key。
+        for _ in vorbis.remove("comment") {}
+        for kept in flac_kept_comments {
+            vorbis.push("comment".to_string(), kept);
+        }
+        if let Some(cmt) = flac_comment {
+            vorbis.insert("comment".to_string(), cmt);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        vorbis.save_to(&mut file, WriteOptions::default())?;
+        eprintln!("[DEBUG] save_metadata_to_file: flac vorbis save_to done");
+        return Ok(());
+    }
 
     eprintln!("[DEBUG] save_metadata_to_file: calling save_to_path");
     let save_result = tagged.save_to_path(path, WriteOptions::default());
