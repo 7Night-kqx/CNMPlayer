@@ -9095,8 +9095,10 @@ Err(err) => {
     /// Resolve a local library track to its online Netease song_id embedded in
     /// the file's metadata (same matching as I / Alt+I).
     /// Returns `None` when the file carries no song id.
+    /// Reads the id directly from the file metadata each call so it never goes
+    /// stale vs. the in-memory `online_song_id` cache.
     pub fn local_track_matched_song_id(&self, track: &crate::local_library::LocalTrack) -> Option<String> {
-        track.online_song_id.clone()
+        crate::data::metadata::read_song_id(&track.file_path)
     }
 
     /// Per-track (liked, cloud, downloaded) flags aligned with a playlist track
@@ -9155,7 +9157,7 @@ Err(err) => {
             .tracks
             .iter()
             .filter(|t| {
-                let has_id = t.online_song_id.is_some();
+                let has_id = crate::data::metadata::read_song_id(&t.file_path).is_some();
                 !has_id && !self.local_match_started.contains(&t.song_id)
             })
             .map(|t| {
@@ -9165,7 +9167,7 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
-                    t.online_song_id.clone(),
+                    crate::data::metadata::read_song_id(&t.file_path),
                 )
             })
             .collect();
@@ -9214,7 +9216,7 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
-                    t.online_song_id.clone(),
+                    crate::data::metadata::read_song_id(&t.file_path),
                 )
             })
             .collect();
@@ -9270,8 +9272,12 @@ Err(err) => {
                         {
                             if track.online_song_id.as_deref() != Some(sid.as_str()) {
                                 let path = track.file_path.clone();
-                                let _ = crate::data::metadata::write_song_id(&path, &sid);
-                                track.online_song_id = Some(sid);
+                                let has_id =
+                                    crate::data::metadata::read_song_id(&path).is_some();
+                                if !has_id {
+                                    let _ = crate::data::metadata::write_song_id(&path, &sid);
+                                    track.online_song_id = Some(sid);
+                                }
                             }
                         }
                     }
@@ -9642,8 +9648,10 @@ async fn match_local_track_online_by_id(
             .iter()
             .find(|t| t.song_id == track.song_id);
         if let Some(lt) = local_track {
-            if let Some(id) = &lt.online_song_id {
-                return match Self::match_local_track_online_by_id(&mut self.api, id).await {
+            // File-metadata id is the authoritative source; re-read it live so
+            // a stale in-memory `online_song_id` cache never misdirects I/Alt+I.
+            if let Some(id) = crate::data::metadata::read_song_id(&lt.file_path) {
+                return match Self::match_local_track_online_by_id(&mut self.api, &id).await {
                     LocalMatchOutcome::Matched(Some(m)) => Some(m),
                     _ => None,
                 };
