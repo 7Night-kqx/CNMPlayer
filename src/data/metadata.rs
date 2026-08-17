@@ -3,7 +3,7 @@ use anyhow::Result;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagItem};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -116,6 +116,44 @@ pub fn read_composers(path: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+/// 读取本地文件元数据中的网易云歌曲 ID（存于 MusicBrainzRecordingId 字段）。
+/// 网易云 song id 是纯数字，故仅当该字段全为 ASCII 数字时才视为 ID，
+/// 避免误读真实元数据（如真实 MusicBrainz ID 是 UUID）。
+pub fn read_song_id(path: &Path) -> Option<String> {
+    let Ok(tagged) = lofty::read_from_path(path) else {
+        return None;
+    };
+    let tag = tagged.primary_tag()?;
+    let value = tag
+        .get_string(ItemKey::MusicBrainzRecordingId)?
+        .trim()
+        .to_string();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// 把网易云歌曲 ID 写入本地文件元数据（存于 MusicBrainzRecordingId 字段）。
+pub fn write_song_id(path: &Path, song_id: &str) -> anyhow::Result<()> {
+    let mut tagged = lofty::read_from_path(path)?;
+    if tagged.primary_tag_mut().is_none() {
+        let tag_type = tagged.primary_tag_type();
+        tagged.insert_tag(lofty::tag::Tag::new(tag_type));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| anyhow::anyhow!("no tag found"))?;
+    tag.take(ItemKey::MusicBrainzRecordingId).for_each(drop);
+    tag.insert_unchecked(TagItem::new(
+        ItemKey::MusicBrainzRecordingId,
+        ItemValue::Text(song_id.to_string()),
+    ));
+    tagged.save_to_path(path, WriteOptions::default())?;
+    Ok(())
 }
 
 fn read_embedded_cover(tagged: &TaggedFile) -> Option<(Vec<u8>, u64)> {
@@ -493,6 +531,7 @@ pub fn save_metadata_to_file(
     cover: Option<&[u8]>,
     lyrics: Option<&[LyricLine]>,
     include_trans: bool,
+    song_id: Option<&str>,
 ) -> Result<()> {
     // eprintln!("[DEBUG] save_metadata_to_file: path={:?}, title={:?}, artist={:?}, album={:?}, date={:?}, cover={}, lyrics={}",
     //     path, title, artist, album, date, cover.is_some(), lyrics.is_some());
@@ -556,6 +595,16 @@ pub fn save_metadata_to_file(
         // Try Lyrics first (writes LYRICS for Vorbis). If unsupported (ID3v2), fall back to UnsyncLyrics.
         if !tag.insert_text(ItemKey::Lyrics, lrc.clone()) {
             tag.insert_text(ItemKey::UnsyncLyrics, lrc);
+        }
+    }
+
+    if let Some(id) = song_id {
+        if !id.is_empty() {
+            tag.take(ItemKey::MusicBrainzRecordingId).for_each(drop);
+            tag.insert_unchecked(TagItem::new(
+                ItemKey::MusicBrainzRecordingId,
+                ItemValue::Text(id.to_string()),
+            ));
         }
     }
 

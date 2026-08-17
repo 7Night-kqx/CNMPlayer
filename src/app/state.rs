@@ -278,6 +278,12 @@ pub struct SaveSelections {
     pub lyrics: bool,
     pub cover: bool,
     pub include_trans: bool,
+    #[serde(default = "default_save_song_id")]
+    pub song_id: bool,
+}
+
+fn default_save_song_id() -> bool {
+    true
 }
 
 impl Default for SaveSelections {
@@ -290,13 +296,21 @@ impl Default for SaveSelections {
             lyrics: true,
             cover: true,
             include_trans: false,
+            song_id: true,
         }
     }
 }
 
 impl SaveSelections {
     pub fn any(&self) -> bool {
-        self.title || self.artist || self.album || self.date || self.lyrics || self.cover || self.include_trans
+        self.title
+            || self.artist
+            || self.album
+            || self.date
+            || self.lyrics
+            || self.cover
+            || self.include_trans
+            || self.song_id
     }
 }
 
@@ -311,12 +325,14 @@ pub struct PendingSaveInfo {
     pub file_has_lyrics: bool,
     pub file_has_trans: bool,
     pub file_cover: Option<Arc<Vec<u8>>>,
+    pub file_song_id: Option<String>,
     pub matched_title: String,
     pub matched_artist: String,
     pub matched_album: String,
     pub matched_date: Option<i32>,
     pub matched_cover: Option<Arc<Vec<u8>>>,
     pub matched_lyrics: Option<Vec<LyricLine>>,
+    pub matched_song_id: Option<String>,
     pub selections: SaveSelections,
     pub focus: usize,
 }

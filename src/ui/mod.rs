@@ -457,7 +457,23 @@ fn draw_u_match_dialog(frame: &mut Frame, app: &mut App) {
         let c = app.u_compare.as_ref().unwrap();
         let original = match &c.target {
             UTarget::Cloud(t) => compare_fields_from_track(&t.track),
-            UTarget::Local(t) => compare_fields_from_track(&t.track),
+            UTarget::Local(t) => {
+                let mut f = compare_fields_from_track(&t.track);
+                if let Some(fp) = &t.track.file_path {
+                    if let Some(id) = app
+                        .local_library
+                        .library
+                        .tracks
+                        .iter()
+                        .find(|lt| &lt.file_path == fp)
+                        .and_then(|lt| lt.online_song_id.clone())
+                        .or_else(|| crate::data::metadata::read_song_id(fp))
+                    {
+                        f.song_id = id;
+                    }
+                }
+                f
+            }
         };
         let matched = CompareFields {
             title: c.matched.title.clone().unwrap_or_default(),

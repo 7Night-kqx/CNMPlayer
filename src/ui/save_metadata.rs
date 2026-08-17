@@ -319,7 +319,8 @@ fn draw_save_confirm(frame: &mut Frame, app: &mut App, size: Rect) {
                 3 => info.selections.date,
                 4 => info.selections.lyrics,
                 5 => info.selections.cover,
-                _ => info.selections.include_trans,
+                6 => info.selections.include_trans,
+                _ => info.selections.song_id,
             };
             let selected = if $idx == 4 { selected || info.selections.include_trans } else { selected };
             let focused = $idx == info.focus;
@@ -356,9 +357,10 @@ fn draw_save_confirm(frame: &mut Frame, app: &mut App, size: Rect) {
     row!(4, "Lyrics", Some(if info.file_has_lyrics { "✓".into() } else { "—".into() }), Some(if info.matched_lyrics.is_some() { "✓".into() } else { "—".into() }));
     row!(5, "Cover", Some(if info.file_has_cover { "✓".into() } else { "—".into() }), Some(if info.matched_cover.is_some() { "✓".into() } else { "—".into() }));
 
-    if info.matched_lyrics.as_deref().is_some_and(crate::data::metadata::lyrics_have_trans) {
-        row!(6, "Trans", Some(if info.file_has_trans { "✓".into() } else { "—".into() }), Some("✓".into()));
-    }
+    row!(6, "Trans",
+        Some(if info.file_has_trans { "✓".into() } else { "—".into() }),
+        Some(if info.matched_lyrics.as_deref().is_some_and(crate::data::metadata::lyrics_have_trans) { "✓".into() } else { "—".into() }));
+    row!(7, "ID", info.file_song_id.clone(), info.matched_song_id.clone());
 
     let prompt = format!(
         " {} ",

@@ -52,6 +52,8 @@ struct CacheEntry {
     artist: String,
     album: String,
     duration_millis: u64,
+    #[serde(default)]
+    online_song_id: Option<String>,
 }
 
 fn cache_dir() -> PathBuf {
@@ -109,6 +111,8 @@ pub struct LocalTrack {
     pub lrc_path: Option<PathBuf>,
     pub mtime: u64,
     pub added: u64,
+    /// 本地文件元数据里手动/自动写入的网易云歌曲 ID（自定义 tag `song_id`）。
+    pub online_song_id: Option<String>,
 }
 
 pub(crate) fn read_lightweight_metadata(path: &Path) -> Option<(String, String, String, i64)> {
@@ -171,6 +175,7 @@ fn read_local_track(path: &Path, mtime: u64, added: u64) -> Option<LocalTrack> {
     let (title, artist, album, duration_ms) = read_lightweight_metadata(path)?;
     let song_id = song_id_from_path(path);
     let lrc_path = find_lrc_path(path);
+    let online_song_id = crate::data::metadata::read_song_id(path);
 
     Some(LocalTrack {
         song_id,
@@ -182,6 +187,7 @@ fn read_local_track(path: &Path, mtime: u64, added: u64) -> Option<LocalTrack> {
         lrc_path,
         mtime,
         added,
+        online_song_id,
     })
 }
 
@@ -328,6 +334,7 @@ impl LocalLibrary {
                             lrc_path,
                             mtime: *mtime,
                             added: *added,
+                            online_song_id: entry.online_song_id.clone(),
                         });
                     }
                 }
@@ -353,6 +360,7 @@ impl LocalLibrary {
                     artist: t.artist.clone(),
                     album: t.album.clone(),
                     duration_millis: t.duration_ms.max(0) as u64,
+                    online_song_id: t.online_song_id.clone(),
                 },
             );
         }
@@ -428,6 +436,7 @@ impl LocalLibrary {
             artist: String::new(),
             album: String::new(),
             duration_millis: 0,
+            online_song_id: None,
         });
         entry.title = title.to_string();
         entry.artist = artist.to_string();

@@ -3276,23 +3276,27 @@ async fn loop_cloud_disk_fetch(mut api: ApiState, tx: Sender<CloudDiskFetchResul
 /// don't hammer the search API.
 async fn loop_local_track_match(
     mut api: ApiState,
-    jobs: Vec<(String, String, String, i64, String)>,
+    jobs: Vec<(String, String, String, i64, String, Option<String>)>,
     tx: Sender<LocalMatchResult>,
     interval_ms: u64,
 ) {
-    for (key, title, artist, duration_ms, album) in jobs {
+    for (key, title, artist, duration_ms, album, online_song_id) in jobs {
         let mut outcome = None;
         let mut backoff = LOCAL_MATCH_RETRY_BASE_MS;
         for attempt in 0..=LOCAL_MATCH_MAX_RETRIES {
-            match App::match_local_track_online_free_checked(
-                &mut api,
-                &title,
-                &artist,
-                &album,
-                duration_ms,
-            )
-            .await
-            {
+            let matched = if let Some(id) = &online_song_id {
+                App::match_local_track_online_by_id(&mut api, id).await
+            } else {
+                App::match_local_track_online_free_checked(
+                    &mut api,
+                    &title,
+                    &artist,
+                    &album,
+                    duration_ms,
+                )
+                .await
+            };
+            match matched {
                 LocalMatchOutcome::Matched(matched) => {
                     outcome = Some(LocalMatchResult {
                         key: key.clone(),
@@ -3684,6 +3688,7 @@ async fn write_download_metadata(
     let meta_date = date;
     let meta_cover = cover;
     let meta_lyrics = lyrics;
+    let meta_song_id = req.song_id.clone();
 
     tokio::task::spawn_blocking(move || {
         write_tags_to_downloaded_file(
@@ -3694,6 +3699,7 @@ async fn write_download_metadata(
             meta_date,
             meta_cover,
             meta_lyrics,
+            Some(meta_song_id.as_str()),
         )
     })
     .await
@@ -3708,6 +3714,7 @@ fn write_tags_to_downloaded_file(
     date: Option<i32>,
     cover: Option<Vec<u8>>,
     lyrics: Option<Vec<LyricLine>>,
+    song_id: Option<&str>,
 ) -> anyhow::Result<()> {
     use lofty::config::WriteOptions;
     use lofty::file::{AudioFile, TaggedFileExt};
@@ -3763,6 +3770,13 @@ fn write_tags_to_downloaded_file(
         tag.remove_key(ItemKey::UnsyncLyrics);
         if !tag.insert_text(ItemKey::Lyrics, lrc.clone()) {
             tag.insert_text(ItemKey::UnsyncLyrics, lrc);
+        }
+    }
+
+    if let Some(id) = song_id {
+        if !id.is_empty() {
+            tag.take(ItemKey::MusicBrainzRecordingId);
+            tag.insert_text(ItemKey::MusicBrainzRecordingId, id.to_string());
         }
     }
 
@@ -9127,6 +9141,9 @@ Err(err) => {
     /// Returns `None` while the match is pending, when no match was found, or
     /// when the file's mtime changed since it was matched (stale cache entry).
     pub fn local_track_matched_song_id(&self, track: &crate::local_library::LocalTrack) -> Option<String> {
+        if let Some(id) = &track.online_song_id {
+            return Some(id.clone());
+        }
         let entry = self.local_match_cache.get(&track.song_id)?;
         if entry.mtime != track.mtime {
             return None;
@@ -9184,7 +9201,7 @@ Err(err) => {
         if self.local_match_loading {
             return;
         }
-        let jobs: Vec<(String, String, String, i64, String)> = self
+        let jobs: Vec<(String, String, String, i64, String, Option<String>)> = self
             .local_library
             .library
             .tracks
@@ -9203,13 +9220,14 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
+                    t.online_song_id.clone(),
                 )
             })
             .collect();
         if jobs.is_empty() {
             return;
         }
-        for (key, _, _, _, _) in &jobs {
+        for (key, _, _, _, _, _) in &jobs {
             self.local_match_started.insert(key.clone());
         }
         let (res_tx, res_rx) = mpsc::channel::<LocalMatchResult>();
@@ -9239,7 +9257,7 @@ Err(err) => {
             ));
             return;
         }
-        let jobs: Vec<(String, String, String, i64, String)> = self
+        let jobs: Vec<(String, String, String, i64, String, Option<String>)> = self
             .local_library
             .library
             .tracks
@@ -9251,11 +9269,12 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
+                    t.online_song_id.clone(),
                 )
             })
             .collect();
         self.local_match_started.clear();
-        for (key, _, _, _, _) in &jobs {
+        for (key, _, _, _, _, _) in &jobs {
             self.local_match_started.insert(key.clone());
         }
         self.local_match_total = total;
@@ -9296,14 +9315,34 @@ Err(err) => {
                         self.local_match_started.remove(&result.key);
                         continue;
                     }
-                    let mtime = self
-                        .local_library
-                        .library
-                        .tracks
-                        .iter()
-                        .find(|t| t.song_id == result.key)
-                        .map(|t| t.mtime)
-                        .unwrap_or(0);
+                    let mtime;
+                    if let Some(sid) = result.song_id.clone() {
+                        if let Some(track) = self
+                            .local_library
+                            .library
+                            .tracks
+                            .iter_mut()
+                            .find(|t| t.song_id == result.key)
+                        {
+                            mtime = track.mtime;
+                            if track.online_song_id.as_deref() != Some(sid.as_str()) {
+                                let path = track.file_path.clone();
+                                let _ = crate::data::metadata::write_song_id(&path, &sid);
+                                track.online_song_id = Some(sid.clone());
+                            }
+                        } else {
+                            mtime = 0;
+                        }
+                    } else {
+                        mtime = self
+                            .local_library
+                            .library
+                            .tracks
+                            .iter()
+                            .find(|t| t.song_id == result.key)
+                            .map(|t| t.mtime)
+                            .unwrap_or(0);
+                    }
                     self.local_match_cache.insert(
                         result.key,
                         LocalMatchCacheEntry {
@@ -9684,57 +9723,148 @@ async fn match_local_track_online_free_checked(
     }))
 }
 
+/// Match a local track directly by its embedded online song ID (custom tag
+/// `song_id`). Invalid / failed lookups are reported as a clean "no match"
+/// rather than an API failure, since the ID is authoritative for the track.
+async fn match_local_track_online_by_id(
+    api: &mut ApiState,
+    song_id: &str,
+) -> LocalMatchOutcome {
+    if song_id.is_empty() {
+        return LocalMatchOutcome::Matched(None);
+    }
+    let resp = match api.song_detail(song_id).await {
+        Ok(r) => r,
+        Err(_) => return LocalMatchOutcome::Matched(None),
+    };
+    if response_code(&resp) != 200 {
+        return LocalMatchOutcome::Matched(None);
+    }
+    let Some(name) = resp.body.pointer("/songs/0/name").and_then(|v| v.as_str()) else {
+        return LocalMatchOutcome::Matched(None);
+    };
+    let artist = resp
+        .body
+        .pointer("/songs/0/artists")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+        .unwrap_or_default();
+    let album = resp
+        .body
+        .pointer("/songs/0/album/name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let cover = resp
+        .body
+        .pointer("/songs/0/al/picUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            resp.body
+                .pointer("/songs/0/album/picUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    LocalMatchOutcome::Matched(Some((song_id.to_string(), cover, name.to_string(), artist, album)))
+}
+
+
     /// Try to match a local track to an online song by searching with multiple query strategies
     /// and scoring results. Returns (online_id, cover_url, title, artist, album) if a good match
     /// is found.
     pub(crate) async fn match_local_track_online(&mut self, track: &PlaybackTrack) -> Option<(String, Option<String>, String, String, String)> {
-        // Cache-first: the local list row's ☁️/❤️ markers come from
+        // 1. Cache-first: the local list row's ☁️/❤️ markers come from
         // `local_match_cache`, so prefer a valid cached match to keep play-time,
         // collapsed-bar, fullscreen and detail views consistent with the list.
-        let cached = self
+        let local_track = self
             .local_library
             .library
             .tracks
             .iter()
-            .find(|t| t.song_id == track.song_id)
-            .and_then(|t| self.local_track_matched_song_id(t));
-        if let Some(online_id) = cached {
-            // Best-effort enrich from online detail; fall back to cached id alone.
-            if let Ok(resp) = self.api.song_detail(&online_id).await {
-                if response_code(&resp) == 200 {
-                    if let Some(name) = resp.body.pointer("/songs/0/name").and_then(|v| v.as_str()) {
-                        let artist = resp
-                            .body
-                            .pointer("/songs/0/artists")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| arr.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect::<Vec<_>>().join(" / "))
-                            .unwrap_or_else(|| track.artist.clone());
-                        let album = resp
-                            .body
-                            .pointer("/songs/0/album/name")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| track.album.clone());
-                        let cover = resp
-                            .body
-                            .pointer("/songs/0/al/picUrl")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or_else(|| resp.body.pointer("/songs/0/album/picUrl").and_then(|v| v.as_str()).map(str::to_string));
-                        return Some((online_id, cover, name.to_string(), artist, album));
+            .find(|t| t.song_id == track.song_id);
+        if let Some(lt) = local_track {
+            if let Some(entry) = self.local_match_cache.get(&lt.song_id) {
+                if entry.mtime == lt.mtime {
+                    if let Some(online_id) = &entry.matched {
+                        // Best-effort enrich from online detail; fall back to cached id alone.
+                        if let Ok(resp) = self.api.song_detail(online_id).await {
+                            if response_code(&resp) == 200 {
+                                if let Some(name) = resp.body.pointer("/songs/0/name").and_then(|v| v.as_str()) {
+                                    let artist = resp
+                                        .body
+                                        .pointer("/songs/0/artists")
+                                        .and_then(|v| v.as_array())
+                                        .map(|arr| arr.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect::<Vec<_>>().join(" / "))
+                                        .unwrap_or_else(|| track.artist.clone());
+                                    let album = resp
+                                        .body
+                                        .pointer("/songs/0/album/name")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| track.album.clone());
+                                    let cover = resp
+                                        .body
+                                        .pointer("/songs/0/al/picUrl")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .or_else(|| resp.body.pointer("/songs/0/album/picUrl").and_then(|v| v.as_str()).map(str::to_string));
+                                    return Some((online_id.clone(), cover, name.to_string(), artist, album));
+                                }
+                            }
+                        }
+                        return Some((online_id.clone(), None, track.title.clone(), track.artist.clone(), track.album.clone()));
                     }
                 }
             }
-            return Some((online_id, None, track.title.clone(), track.artist.clone(), track.album.clone()));
         }
-        Self::match_local_track_online_free(
+        // 2. Embedded `song_id` tag: authoritative; an invalid id is a clean no-match.
+        if let Some(lt) = local_track {
+            if let Some(id) = &lt.online_song_id {
+                return match Self::match_local_track_online_by_id(&mut self.api, id).await {
+                    LocalMatchOutcome::Matched(Some(m)) => Some(m),
+                    _ => None,
+                };
+            }
+        }
+        // 3. No id and no cache: search, then persist the matched id back to the file.
+        let matched = Self::match_local_track_online_free(
             &mut self.api,
             &track.title,
             &track.artist,
             &track.album,
             track.duration_ms,
         )
-        .await
+        .await;
+        if let Some((sid, _, _, _, _)) = &matched {
+            let lt = self
+                .local_library
+                .library
+                .tracks
+                .iter()
+                .find(|t| t.song_id == track.song_id);
+            if let Some(lt) = lt {
+                if lt.online_song_id.as_deref() != Some(sid.as_str()) {
+                    let path = lt.file_path.clone();
+                    let _ = crate::data::metadata::write_song_id(&path, sid);
+                    if let Some(t) = self
+                        .local_library
+                        .library
+                        .tracks
+                        .iter_mut()
+                        .find(|t| t.song_id == track.song_id)
+                    {
+                        t.online_song_id = Some(sid.clone());
+                    }
+                }
+            }
+        }
+        matched
     }
 
     fn cloud_file_info(&self, song_id: &str) -> Option<(String, u64)> {
@@ -11278,7 +11408,23 @@ async fn match_local_track_online_free_checked(
                             }
                         }
                     } else {
-                        self.u_id_input = Some(UIdInput { target, buf: String::new() });
+                        let mut buf = String::new();
+                        if let UTarget::Local(t) = &target {
+                            if let Some(fp) = &t.track.file_path {
+                                if let Some(id) = self
+                                    .local_library
+                                    .library
+                                    .tracks
+                                    .iter()
+                                    .find(|lt| &lt.file_path == fp)
+                                    .and_then(|lt| lt.online_song_id.clone())
+                                    .or_else(|| crate::data::metadata::read_song_id(fp))
+                                {
+                                    buf = id;
+                                }
+                            }
+                        }
+                        self.u_id_input = Some(UIdInput { target, buf });
                         self.u_choice = None;
                     }
                 }
@@ -17423,6 +17569,8 @@ fn tick_cloud_upload(&mut self) {
         };
         self.save_metadata_target = Some(now);
         self.save_metadata_matched_online_id = Some(res.song_id);
+        let file_song_id = crate::data::metadata::read_song_id(&path);
+        let matched_song_id = self.save_metadata_matched_online_id.clone();
         self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
             path,
             file_title,
@@ -17433,12 +17581,14 @@ fn tick_cloud_upload(&mut self) {
             file_has_lyrics,
             file_has_trans,
             file_cover,
+            file_song_id,
             matched_title: res.song_name,
             matched_artist: res.artist,
             matched_album: res.album,
             matched_date: None,
             matched_cover,
             matched_lyrics,
+            matched_song_id,
             selections: self.config.save_selections.clone(),
             focus: 0,
         });
@@ -17662,6 +17812,8 @@ fn tick_cloud_upload(&mut self) {
                 });
                 let file_cover = file_meta.as_ref().and_then(|m| m.cover.clone());
                 let default_sel = self.config.save_selections.clone();
+                let file_song_id = crate::data::metadata::read_song_id(&path);
+                let matched_song_id = self.save_metadata_matched_online_id.clone();
                 self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
                     path,
                     file_title,
@@ -17672,12 +17824,14 @@ fn tick_cloud_upload(&mut self) {
                     file_has_lyrics,
                     file_has_trans,
                     file_cover,
+                    file_song_id,
                     matched_title: result.title.unwrap_or_default(),
                     matched_artist: result.artist.unwrap_or_default(),
                     matched_album: result.album.unwrap_or_default(),
                     matched_date: result.date,
                     matched_cover: result.cover.map(Arc::new),
                     matched_lyrics: result.lyrics,
+                    matched_song_id,
                     selections: default_sel,
                     focus: 0,
                 });
@@ -17726,6 +17880,8 @@ fn tick_cloud_upload(&mut self) {
             Some(url) => self.api.fetch_cover_bytes(url).await.ok().map(Arc::new),
             None => None,
         };
+        let file_song_id = crate::data::metadata::read_song_id(&path);
+        let matched_song_id = self.save_metadata_matched_online_id.clone();
         self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
             path,
             file_title,
@@ -17736,12 +17892,14 @@ fn tick_cloud_upload(&mut self) {
             file_has_lyrics,
             file_has_trans,
             file_cover,
+            file_song_id,
             matched_title: picked.title.unwrap_or_default(),
             matched_artist: picked.artist.unwrap_or_default(),
             matched_album: picked.album.unwrap_or_default(),
             matched_date: None,
             matched_cover,
             matched_lyrics: None,
+            matched_song_id,
             selections: self.config.save_selections.clone(),
             focus: 0,
         });
@@ -17779,14 +17937,19 @@ fn tick_cloud_upload(&mut self) {
                 1 => info.selections.artist = !info.selections.artist,
                 2 => info.selections.album = !info.selections.album,
                 3 => info.selections.date = !info.selections.date,
-                4 => info.selections.lyrics = !info.selections.lyrics,
-                5 => info.selections.cover = !info.selections.cover,
-                6 => {
-                    info.selections.include_trans = !info.selections.include_trans;
-                    if info.selections.include_trans {
-                        info.selections.lyrics = true;
+                4 => {
+                    info.selections.lyrics = !info.selections.lyrics;
+                    if !info.selections.lyrics {
+                        info.selections.include_trans = false;
                     }
                 }
+                5 => info.selections.cover = !info.selections.cover,
+                6 => {
+                    if info.selections.lyrics {
+                        info.selections.include_trans = !info.selections.include_trans;
+                    }
+                }
+                7 => info.selections.song_id = !info.selections.song_id,
                 _ => {}
             }
         }
@@ -17811,8 +17974,13 @@ fn tick_cloud_upload(&mut self) {
         let cover = if info.selections.cover { info.matched_cover.as_deref().map(|b| b.as_slice()) } else { None };
         let lyrics = if info.selections.lyrics { info.matched_lyrics.as_deref() } else { None };
         let include_trans = info.selections.include_trans;
+        let song_id = if info.selections.song_id {
+            matched_online_id.as_deref()
+        } else {
+            None
+        };
         match crate::data::metadata::save_metadata_to_file(
-            &info.path, title, artist, album, date, cover, lyrics, include_trans,
+            &info.path, title, artist, album, date, cover, lyrics, include_trans, song_id,
         ) {
             Ok(()) => {
                 self.set_toast(format!("已保存元数据 / Metadata saved"));
@@ -17893,6 +18061,7 @@ fn tick_cloud_upload(&mut self) {
                         return;
                     }
                     self.save_metadata_id_input = None;
+                    self.save_metadata_matched_online_id = Some(id.clone());
                     self.send_save_metadata_fetch_request(
                         crate::data::remote_fetch::FetchSource::Netease,
                         Some(id),
@@ -17925,7 +18094,22 @@ fn tick_cloud_upload(&mut self) {
                 KeyCode::Enter => {
                     match self.save_metadata_source_index {
                         1 => self.start_save_metadata_match().await,
-                        2 => self.save_metadata_id_input = Some(String::new()),
+                        2 => {
+                            let buf = self
+                                .save_metadata_source_track()
+                                .and_then(|t| t.file_path)
+                                .and_then(|fp| {
+                                    self.local_library
+                                        .library
+                                        .tracks
+                                        .iter()
+                                        .find(|lt| &lt.file_path == &fp)
+                                        .and_then(|lt| lt.online_song_id.clone())
+                                        .or_else(|| crate::data::metadata::read_song_id(&fp))
+                                })
+                                .unwrap_or_default();
+                            self.save_metadata_id_input = Some(buf);
+                        }
                         _ => self.start_save_metadata_fetch().await,
                     }
                 }
@@ -17954,12 +18138,12 @@ fn tick_cloud_upload(&mut self) {
                 }
                 KeyCode::Up | KeyCode::BackTab => {
                     if let Some(info) = self.save_metadata_pending_save.as_mut() {
-                        info.focus = if info.focus == 0 { 6 } else { info.focus - 1 };
+                        info.focus = if info.focus == 0 { 7 } else { info.focus - 1 };
                     }
                 }
                 KeyCode::Down | KeyCode::Tab => {
                     if let Some(info) = self.save_metadata_pending_save.as_mut() {
-                        info.focus = (info.focus + 1) % 7;
+                        info.focus = (info.focus + 1) % 8;
                     }
                 }
                 KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
