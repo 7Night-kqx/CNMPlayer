@@ -9364,17 +9364,7 @@ Err(err) => {
         self.downloaded_songs.clear();
         self.load_downloaded_songs();
 
-        let pin_path = user_dir.join("home_pinned.json");
-        if let Ok(data) = std::fs::read(&pin_path) {
-            if let Ok(pins) =
-                serde_json::from_str::<Vec<crate::data::config::HomePinnedTile>>(
-                    &String::from_utf8_lossy(&data),
-                )
-            {
-                self.config.home_pinned = pins;
-            }
-        }
-
+        // home_pinned 为全局共享（存于 config.toml，单一数据源），不再按用户隔离。
         let overrides_dir = user_dir.join("rich_lyrics_overrides");
         let _ = std::fs::create_dir_all(&overrides_dir);
         self.rich_lyrics_overrides_dir = Some(overrides_dir);
@@ -9383,21 +9373,15 @@ Err(err) => {
 
     /// 退出当前用户：把其内存中的用户级缓存落盘，再复位为空（应用级设置保持共享）。
     fn deactivate_user_caches(&mut self) {
-        let Some(uid) = self.current_user_id.clone() else {
+        let Some(_uid) = self.current_user_id.clone() else {
             return;
         };
         let root = resolve_cache_root(&self.config);
-        let user_dir = root.join("users").join(&uid);
-        let _ = std::fs::create_dir_all(&user_dir);
 
         self.save_downloaded_songs();
-        if let Ok(data) = serde_json::to_string(&self.config.home_pinned) {
-            let _ = std::fs::write(user_dir.join("home_pinned.json"), data);
-        }
 
         self.current_user_id = None;
         self.downloaded_songs.clear();
-        self.config.home_pinned = Vec::new();
         self.rich_lyrics_overrides.clear();
         self.rich_lyrics_overrides_dir = Some(root.join("tmplayer_matched_overrides"));
     }
@@ -19174,6 +19158,15 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
         self.refresh_vip_audio_access().await;
         let _ = self.refresh_liked_song_cache().await;
         self.home_sidebar = HomeSidebarState::default();
+        // home_sidebar 重置会清空启动时从 config 填好的本地路径，登录后重新回填。
+        self.home_sidebar.local_dirs = self.config.local_library_dirs.clone();
+        for dir in &self.home_sidebar.local_dirs {
+            let p = std::path::Path::new(dir);
+            if p.is_dir() {
+                let count = self.count_songs_in_dir(p);
+                self.home_sidebar.local_dir_counts.insert(dir.clone(), count);
+            }
+        }
         self.cloud_song_ids.clear();
         self.cloud_disk_loading = false;
         self.cloud_disk_fetch_rx = None;
