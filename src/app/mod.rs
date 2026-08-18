@@ -17933,13 +17933,11 @@ fn tick_cloud_upload(&mut self) {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
 
-        // 流信息（bitrate / mp3DocId / format），尽力获取，失败用默认/扩展名兜底。
-        let mut bitrate: i64 = 0;
+        // 流信息：仅取 mp3DocId（尽力获取，失败用默认/扩展名兜底）。
+        // bitrate/format 须反映本地文件而非在线流（官方 163 key 取本地文件值）。
         let mut mp3_doc_id = String::new();
-        let mut format = String::new();
         if let Ok(stream) = self.api.song_url(song_id).await {
             if let Some(entry) = stream.body.pointer("/data/0") {
-                bitrate = entry.get("br").and_then(|v| v.as_i64()).unwrap_or(0);
                 mp3_doc_id = entry
                     .get("md5")
                     .and_then(|v| v.as_str())
@@ -17952,20 +17950,23 @@ fn tick_cloud_upload(&mut self) {
                     })
                     .or_else(|| entry.get("mp3DocId").and_then(|v| v.as_str()).map(str::to_string))
                     .unwrap_or_default();
-                format = entry
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default();
             }
         }
-        if format.is_empty() {
-            format = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_lowercase())
-                .unwrap_or_default();
-        }
+        // format：本地容器扩展名（flac/ogg/mp3）。
+        let format = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        // bitrate：本地文件实际码率（bps）。lofty 的 overall_bitrate() 返回 kbps。
+        let bitrate: i64 = lofty::read_from_path(path)
+            .ok()
+            .and_then(|t| {
+                use lofty::file::AudioFile;
+                t.properties().overall_bitrate()
+            })
+            .map(|kbps| kbps as i64 * 1000)
+            .unwrap_or(0);
 
         let payload = format!(
             "{{\"musicId\":{},\"musicName\":{},\"artist\":{},\"albumId\":{},\"album\":{},\"albumPicDocId\":{},\"albumPic\":{},\"bitrate\":{},\"mp3DocId\":{},\"duration\":{},\"mvId\":{},\"alias\":{},\"transNames\":{},\"format\":{}}}",

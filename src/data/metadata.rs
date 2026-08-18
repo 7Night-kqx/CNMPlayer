@@ -47,7 +47,9 @@ fn aes128_ecb_encrypt(data: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
 /// 从 lofty 的 Comment 项中提取网易云 163 key 的密文（base64）。
 fn netease_163_base64_from_tag(tag: &Tag) -> Option<String> {
     tag.items().find_map(|item| {
-        if item.key() != ItemKey::Comment {
+        // 官方网易云在 Vorbis（FLAC/OGG）里把 163 key 写入 `DESCRIPTION`（映射 ItemKey::Description），
+        // 在 ID3v2（mp3）里写入 COMM 帧（映射 ItemKey::Comment）；两者都要识别。
+        if !matches!(item.key(), ItemKey::Comment | ItemKey::Description) {
             return None;
         }
         let text = item.value().text()?;
@@ -624,11 +626,11 @@ pub fn save_metadata_to_file(
 ) -> Result<()> {
     // eprintln!("[DEBUG] save_metadata_to_file: path={:?}, title={:?}, artist={:?}, album={:?}, date={:?}, cover={}, lyrics={}",
     //     path, title, artist, album, date, cover.is_some(), lyrics.is_some());
-    // FLAC 走格式专用 VorbisComments 写分支以写出官方小写 `comment`（通用 Tag 写回会固定大写 "COMMENT"）。
-    let is_flac = path
+    // FLAC/OGG 走格式专用 VorbisComments 写分支，把 163 key 写入官方一致的 `DESCRIPTION`。
+    let is_vorbis = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("flac"))
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "flac" | "ogg"))
         .unwrap_or(false);
     let mut tagged = lofty::read_from_path(path)?;
     let tag = tagged.primary_tag_mut().ok_or_else(|| anyhow::anyhow!("no tag found"))?;
@@ -703,66 +705,50 @@ pub fn save_metadata_to_file(
         }
     }
 
-    // flac 专用：把保留的非 163 comment 与新 163 comment 暂存，稍后写入小写 `comment`。
-    let mut flac_comment: Option<String> = None;
-    let mut flac_kept_comments: Vec<String> = Vec::new();
+    // Vorbis 专用：暂存新 163 comment，稍后写入官方一致的 `DESCRIPTION`。
+    let mut vorbis_comment: Option<String> = None;
 
     if let Some(comment) = netease_comment {
         if !comment.is_empty() {
-            // 仅保留非 163 key 的既有 comment，移除旧的 163 key comment。
-            let kept = tag
-                .take(ItemKey::Comment)
-                .filter(|item| {
-                    item.value()
-                        .text()
-                        .map(|t| !t.trim().starts_with(NETEASE_163_PREFIX))
-                        .unwrap_or(true)
-                })
-                .collect::<Vec<_>>();
-            if is_flac {
-                flac_comment = Some(comment.to_string());
-                for item in kept {
-                    if let Some(t) = item.value().text() {
-                        flac_kept_comments.push(t.to_string());
-                    }
-                }
+            // 覆盖语义：移除全部既有 comment（含用户手写的非 163 备注），只写入新的 163 comment。
+            tag.take(ItemKey::Comment).for_each(drop);
+            if is_vorbis {
+                vorbis_comment = Some(comment.to_string());
             } else {
-                for item in kept {
-                    tag.insert_unchecked(item);
-                }
-                tag.insert_unchecked(TagItem::new(
+                let mut item = TagItem::new(
                     ItemKey::Comment,
                     ItemValue::Text(comment.to_string()),
-                ));
+                );
+                // 官方网易云把 comment 写入 ID3v2 COMM 帧时语言字段为 `chs`（简体中文），
+                // 默认 TagItem 语言是 UNKNOWN_LANGUAGE "XXX"，会显示成 COMM::XXX。
+                item.set_lang(*b"chs");
+                tag.insert_unchecked(item);
             }
         }
     }
 
     purge_invalid_language_items(tag);
 
-    if is_flac && flac_comment.is_some() {
-        // flac 专用：把主 tag 转为 VorbisComments，写出与官方一致的小写 `comment` 一次写回。
-        // 通用 Tag 的 ItemKey::Comment 写回会经 map_key 固定映射大写 "COMMENT"，与官方小写
-        // `comment` 并存造成重复（见 Ava Max - Salt.flac）。此处从 tagged 移除主 tag 并整体转换，
-        // 其余字段（title/artist/album/date/cover/lyrics/song_id）经 From<Tag> 合并保留。
+    if is_vorbis && vorbis_comment.is_some() {
+        // Vorbis 专用：把主 tag 转为 VorbisComments，把 163 key 写入官方一致的小写 `DESCRIPTION`。
+        // 官方网易云在 Vorbis 里用 `DESCRIPTION` 承载 163 key；旧程序误写 `comment` 造成两个独立字段。
+        // 这里从 tagged 移除主 tag 并整体转换，其余字段（title/artist/album/date/cover/lyrics/song_id）经 From<Tag> 合并保留。
         let primary = tagged
             .remove(TagType::VorbisComments)
             .ok_or_else(|| anyhow::anyhow!("no vorbis comments tag"))?;
         let mut vorbis: VorbisComments = primary.into();
-        // 清掉所有既有 comment（大小写不敏感），再写回非 163 的保留项与新的 163 key。
+        // 清掉所有既有承载字段（官方 `DESCRIPTION` 与旧程序 `comment`，均大小写不敏感），只写一条。
+        for _ in vorbis.remove("DESCRIPTION") {}
         for _ in vorbis.remove("comment") {}
-        for kept in flac_kept_comments {
-            vorbis.push("comment".to_string(), kept);
-        }
-        if let Some(cmt) = flac_comment {
-            vorbis.insert("comment".to_string(), cmt);
+        if let Some(cmt) = vorbis_comment {
+            vorbis.insert("DESCRIPTION".to_string(), cmt);
         }
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)?;
         vorbis.save_to(&mut file, WriteOptions::default())?;
-        eprintln!("[DEBUG] save_metadata_to_file: flac vorbis save_to done");
+        eprintln!("[DEBUG] save_metadata_to_file: vorbis save_to done");
         return Ok(());
     }
 
