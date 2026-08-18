@@ -715,13 +715,11 @@ pub fn save_metadata_to_file(
             if is_vorbis {
                 vorbis_comment = Some(comment.to_string());
             } else {
-                let mut item = TagItem::new(
+                // 保留默认语言：TagItem 默认 UNKNOWN_LANGUAGE "XXX"，即 COMM::XXX。
+                let item = TagItem::new(
                     ItemKey::Comment,
                     ItemValue::Text(comment.to_string()),
                 );
-                // 官方网易云把 comment 写入 ID3v2 COMM 帧时语言字段为 `chs`（简体中文），
-                // 默认 TagItem 语言是 UNKNOWN_LANGUAGE "XXX"，会显示成 COMM::XXX。
-                item.set_lang(*b"chs");
                 tag.insert_unchecked(item);
             }
         }

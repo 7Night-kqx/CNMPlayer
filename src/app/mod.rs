@@ -3587,7 +3587,7 @@ async fn download_one_song(
                 });
             }
             if req.write_metadata {
-                if let Err(err) = write_download_metadata(api, &final_path, req).await {
+                if let Err(err) = write_download_metadata(&final_path, req).await {
                     eprintln!("[CNMPlayer] download metadata write failed: {err}");
                 }
             }
@@ -3597,88 +3597,58 @@ async fn download_one_song(
     }
 }
 
-async fn write_download_metadata(
-    api: &mut ApiState,
-    path: &Path,
-    req: &DownloadRequest,
-) -> Result<()> {
-    let song_id = req.song_id.clone();
-    let detail = api.song_detail(&song_id).await.ok();
-    let title = detail
-        .as_ref()
-        .and_then(|d| d.body.pointer("/songs/0/name"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| req.title.clone());
-    let artist = detail
-        .as_ref()
-        .and_then(|d| d.body.pointer("/songs/0/artists/0/name"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| req.artist.clone());
-    let album = detail
-        .as_ref()
-        .and_then(|d| d.body.pointer("/songs/0/album/name"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_default();
-    let date = detail
-        .as_ref()
-        .and_then(|d| d.body.pointer("/songs/0/album/publishTime"))
-        .and_then(|v| v.as_i64())
-        .map(|ms| (ms / 1000) as i32);
-    let cover_url = detail
-        .as_ref()
-        .and_then(|d| d.body.pointer("/songs/0/al/picUrl"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            detail
-                .as_ref()
-                .and_then(|d| d.body.pointer("/songs/0/album/picUrl"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        });
+async fn write_download_metadata(path: &Path, req: &DownloadRequest) -> Result<()> {
+    // 读下载文件时长（worker Netease 分支守卫要求 duration_secs > 0）。
+    let duration_secs = lofty::read_from_path(path)
+        .ok()
+        .map(|t| {
+            use lofty::file::AudioFile;
+            t.properties().duration().as_secs()
+        })
+        .unwrap_or(0);
 
-    let cover = match cover_url.as_deref() {
-        Some(url) => api.fetch_cover_bytes(url).await.ok().filter(|b| !b.is_empty()),
-        None => None,
+    let request = crate::data::remote_fetch::RemoteFetchRequest {
+        key: crate::data::remote_fetch::TrackKey {
+            path: Some(path.to_path_buf()),
+            title: req.title.clone(),
+            artist: req.artist.clone(),
+            album: req.album.clone(),
+        },
+        path: Some(path.to_path_buf()),
+        title: req.title.clone(),
+        artist: req.artist.clone(),
+        album: req.album.clone(),
+        duration_secs,
+        has_lyrics: false,
+        has_cover: false,
+        options: crate::data::remote_fetch::FetchOptions {
+            enable_fetch: true,
+            download: false,
+            enable_fingerprint: false,
+            acoustid_api_key: None,
+        },
+        online_id: Some(req.song_id.clone()),
+        preferred_source: crate::data::remote_fetch::FetchSource::Netease,
+        skip_throttle: true,
+        lyrics_override: false,
     };
 
-    let mut lyrics: Option<Vec<LyricLine>> = None;
-    if let Ok(resp) = api.lyric(&song_id).await {
-        let lrc = resp
-            .body
-            .pointer("/lrc/lyric")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .filter(|s| !s.trim().is_empty());
-        let trans = resp
-            .body
-            .pointer("/tlyric/lyric")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .filter(|s| !s.trim().is_empty());
-        let roma = resp
-            .body
-            .pointer("/romalrc/lyric")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .filter(|s| !s.trim().is_empty());
-        if let Some(lrc) = lrc {
-            if let Some(parsed) = parse_lrc(&lrc) {
-                lyrics = Some(merge_lyric_subtitles(parsed, trans.as_deref(), roma.as_deref()));
-            }
-        }
-    }
+    // 与主页「根据 id 匹配」同源：走 process_request(FetchSource::Netease)，
+    // 全量字段（title/artist/album/date/lyrics/cover）一致。阻塞调用用 spawn_blocking 包裹。
+    let result = tokio::task::spawn_blocking(move || {
+        crate::data::remote_fetch::process_request(request)
+    })
+    .await
+    .map_err(|err| anyhow!("metadata fetch task join failed: {err}"))?
+    .ok_or_else(|| anyhow!("no metadata match"))?;
 
     let path = path.to_path_buf();
-    let meta_title = title;
-    let meta_artist = artist;
-    let meta_album = album;
-    let meta_date = date;
-    let meta_cover = cover;
-    let meta_lyrics = lyrics;
+    let meta_title = result.title.unwrap_or_else(|| req.title.clone());
+    let meta_artist = result.artist.unwrap_or_else(|| req.artist.clone());
+    let meta_album = result.album.unwrap_or_default();
+    let meta_date = result.date;
+    let meta_cover = result.cover;
+    let meta_lyrics = result.lyrics;
     let meta_song_id = req.song_id.clone();
 
     tokio::task::spawn_blocking(move || {
@@ -16830,7 +16800,7 @@ fn tick_cloud_upload(&mut self) {
         };
         let picked_title = req.title.clone();
         let picked_artist = req.artist.clone();
-        let result = write_download_metadata(&mut self.api, &apply.dest_path, &req).await;
+        let result = write_download_metadata(&apply.dest_path, &req).await;
         match result {
             Ok(_) => {
                 self.set_toast(format!(
@@ -17043,7 +17013,7 @@ fn tick_cloud_upload(&mut self) {
                 preset_url: None,
                 format_type,
             };
-            if let Err(e) = write_download_metadata(&mut api, &dest_path, &req).await {
+            if let Err(e) = write_download_metadata(&dest_path, &req).await {
                 eprintln!("[CNMPlayer] upload prep metadata write failed: {e}");
             }
         }
@@ -17367,56 +17337,16 @@ fn tick_cloud_upload(&mut self) {
             self.set_toast("文件不存在 / File not found");
             return;
         }
-        let file_meta = crate::data::metadata::read_metadata(&path).ok();
-        let file_title = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.title.clone());
-        let file_artist = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.artist.clone());
-        let file_album = file_meta.as_ref().map_or_else(|| "Unknown".to_string(), |m| m.album.clone());
-        let file_date = file_meta.as_ref().and_then(|m| m.date);
-        let file_has_cover = file_meta.as_ref().map_or(false, |m| m.cover.is_some());
-        let file_has_lyrics = file_meta.as_ref().and_then(|m| m.lyrics.as_ref()).map_or(false, |l| !l.is_empty());
-        let file_has_trans = file_meta.as_ref().and_then(|m| m.lyrics.as_ref()).map_or(false, |l| {
-            l.iter().any(|line| line.trans.is_some() || line.roma.is_some())
-        });
-        let file_cover = file_meta.as_ref().and_then(|m| m.cover.clone());
-        let matched_lyrics = if self.recognize_lyrics.is_empty() {
-            None
-        } else {
-            Some(self.recognize_lyrics.clone())
-        };
-        let matched_cover = match self.recognize_cover.url.as_deref() {
-            Some(url) => self.api.fetch_cover_bytes(url).await.ok().map(Arc::new),
-            None => None,
-        };
+        // 与主页 O 键「根据 id 匹配」一致：走 remote_fetch 的 FetchSource::Netease worker，
+        // 由它统一获取 title/artist/album/date/lyrics/cover，而非在此直接构造 PendingSaveInfo。
         self.save_metadata_target = Some(now);
-        self.save_metadata_matched_online_id = Some(res.song_id);
-        let file_song_id = crate::data::metadata::read_song_id(&path);
-        let file_has_netease = crate::data::metadata::file_has_netease_comment(&path);
-        let matched_song_id = self.save_metadata_matched_online_id.clone();
-        self.save_metadata_pending_save = Some(crate::app::state::PendingSaveInfo {
-            path,
-            file_title,
-            file_artist,
-            file_album,
-            file_date,
-            file_has_cover,
-            file_has_lyrics,
-            file_has_trans,
-            file_has_netease,
-            file_cover,
-            file_song_id,
-            matched_title: res.song_name,
-            matched_artist: res.artist,
-            matched_album: res.album,
-            matched_date: None,
-            matched_cover,
-            matched_lyrics,
-            matched_song_id,
-            selections: self.config.save_selections.clone(),
-            focus: 0,
-        });
-        self.save_metadata_phase = SaveMetadataPhase::SaveConfirm;
+        self.save_metadata_matched_online_id = Some(res.song_id.clone());
         self.save_metadata_direct = true;
         self.save_metadata_active = true;
+        self.send_save_metadata_fetch_request(
+            crate::data::remote_fetch::FetchSource::Netease,
+            Some(res.song_id),
+        );
     }
 
     fn save_metadata_source_track(&self) -> Option<PlaybackTrack> {

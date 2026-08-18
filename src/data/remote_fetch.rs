@@ -164,7 +164,7 @@ fn prune_last_attempt_map(last_attempt: &mut HashMap<TrackKey, Instant>) {
     }
 }
 
-fn process_request(req: RemoteFetchRequest) -> Option<RemoteFetchResult> {
+pub(crate) fn process_request(req: RemoteFetchRequest) -> Option<RemoteFetchResult> {
     if !req.options.enable_fetch {
         return None;
     }
@@ -271,6 +271,15 @@ fn process_request(req: RemoteFetchRequest) -> Option<RemoteFetchResult> {
             } else {
                 req.online_id.clone()
             };
+
+            // online_id 已存在（精确/在线匹配）时上面不会走 netease_search，日期需从详情补充。
+            if out.date.is_none() {
+                if let Some(id) = netease_id.as_ref() {
+                    if let Some(detail) = netease_song_detail(id) {
+                        out.date = song_detail_year(&detail);
+                    }
+                }
+            }
 
             if need_lyrics {
                 let mut lyric_set = netease_id.as_deref().and_then(netease_fetch);
@@ -382,6 +391,23 @@ fn process_request(req: RemoteFetchRequest) -> Option<RemoteFetchResult> {
                             .and_then(|v| v.as_str())
                         {
                             out.album = Some(al.to_string());
+                        }
+                        if out.date.is_none() {
+                            out.date = song_detail_year(&detail);
+                        }
+                        eprintln!(
+                            "[DEBUG] netease_song_detail date: {:?} (detail={:?})",
+                            out.date,
+                            detail.get("publishTime").and_then(|v| v.as_i64())
+                        );
+                    } else {
+                        eprintln!("[DEBUG] netease_song_detail returned None for id={:?}", id);
+                    }
+                    if out.date.is_none() {
+                        // 详情未拿到日期时回退 netease_search（与 Auto 同源，可靠性有保证）。
+                        if let Some((_, _, _, _, ne_date, _)) = netease_search(&title, &artist) {
+                            out.date = ne_date;
+                            eprintln!("[DEBUG] netease fallback search date: {:?}", ne_date);
                         }
                     }
                     if need_lyrics {
@@ -721,9 +747,14 @@ fn netease_search(
         .and_then(|a| a.get("name"))
         .and_then(|n| n.as_str())
         .map(|n| n.to_string());
-    let date = song.get("album")
-        .and_then(|a| a.get("publishTime"))
+    // 优先单曲发布年份，回退专辑发布年份（搜索接口歌曲节点可能无 publishTime）。
+    let date = song.get("publishTime")
         .and_then(|t| t.as_i64())
+        .or_else(|| {
+            song.get("album")
+                .and_then(|a| a.get("publishTime"))
+                .and_then(|t| t.as_i64())
+        })
         .map(|ms| {
             let secs = ms / 1000;
             let days = secs / 86400;
@@ -744,9 +775,35 @@ fn netease_search(
     Some((id, song_title, song_artist, album, date, track_number))
 }
 
+// 从歌曲详情提取发布年份（毫秒 → 年），优先单曲 publishTime，回退专辑 publishTime。
+pub(crate) fn song_detail_year(detail: &serde_json::Value) -> Option<i32> {
+    let ms = detail
+        .get("publishTime")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            detail
+                .get("album")
+                .and_then(|a| a.get("publishTime"))
+                .and_then(|v| v.as_i64())
+        })?;
+    let secs = ms / 1000;
+    let days = secs / 86400;
+    let mut y = 1970i64;
+    let mut d = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let diy = if leap { 366 } else { 365 };
+        if d < diy { break; }
+        d -= diy;
+        y += 1;
+    }
+    let y32 = y as i32;
+    (y32 > 1900 && y32 < 2100).then_some(y32)
+}
+
 fn netease_song_detail(online_id: &str) -> Option<serde_json::Value> {
     let url = format!(
-        "http://music.163.com/api/song/detail/?id={}&ids=[{}]",
+        "https://music.163.com/api/song/detail/?id={}&ids=[{}]",
         online_id, online_id
     );
     let resp = http_agent().post(&url).send(&[] as &[u8]).ok()?;
