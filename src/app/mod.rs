@@ -11832,14 +11832,14 @@ async fn match_local_track_online_by_id(
     /// Load the cover from the metadata of the most recently added local
     /// track into the local library header cover.
     fn refresh_local_library_cover(&mut self) {
-        let cover_path = self
+        // 与主页本地块封面共用同一套选择逻辑（全量磁盘缓存 + mtime 新→旧 + 回退任意有封面），
+        // 保证本地列表头封面与对应主页块封面一致。
+        let dir = self
             .local_library
-            .library
-            .tracks
-            .iter()
-            .max_by_key(|t| t.added)
-            .map(|t| t.file_path.clone());
-        let Some(path) = cover_path else {
+            .library_dir
+            .as_deref()
+            .and_then(|p| p.to_str());
+        let Some((path, bytes)) = crate::local_library::cached_newest_cover(dir) else {
             self.local_library.cover_path = None;
             self.local_library.cover = CoverFetchState::default();
             return;
@@ -11847,10 +11847,8 @@ async fn match_local_track_online_by_id(
         if self.local_library.cover_path.as_ref() == Some(&path) {
             return;
         }
-        if let Some(bytes) = crate::local_library::read_cover_at_path(&path) {
-            self.local_library.cover_path = Some(path);
-            self.local_library.cover.load_bytes(Arc::new(bytes));
-        }
+        self.local_library.cover_path = Some(path);
+        self.local_library.cover.load_bytes(Arc::new(bytes));
     }
 
     fn count_songs_in_dir(&self, dir: &std::path::Path) -> usize {
@@ -14648,18 +14646,9 @@ self.queue_lock().tracks.clear();
     }
 
     fn pinned_local_cover(&self, dir: Option<&str>) -> Option<Vec<u8>> {
-        let path = self
-            .local_library
-            .library
-            .tracks
-            .iter()
-            .filter(|t| match dir {
-                Some(dir) => t.file_path.starts_with(dir),
-                None => true,
-            })
-            .max_by_key(|t| t.added)
-            .map(|t| t.file_path.clone())?;
-        crate::local_library::read_cover_at_path(&path)
+        // 从磁盘缓存取全量本地文件（不受当前 LocalLibrary 视图影响，避免进入某目录后
+        // library.tracks 被收窄成单目录而让其他块/“所有本地音乐”块封面错乱或缺失）。
+        crate::local_library::cached_newest_cover(dir).map(|(_, bytes)| bytes)
     }
 
     fn rebuild_home_pinned_tiles(&mut self) {

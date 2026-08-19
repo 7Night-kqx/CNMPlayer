@@ -200,6 +200,35 @@ pub fn read_cover_for_track(track: &LocalTrack) -> Option<Vec<u8>> {
     read_cover_at_path(&track.file_path)
 }
 
+/// 返回磁盘缓存里全部本地音频路径，按修改时间降序（新的在前）。
+/// 缓存始终是全部目录的并集，不受 LocalLibrary 页当前视图影响。
+pub fn cached_files_by_mtime() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = load_cache()
+        .unwrap_or_default()
+        .into_values()
+        .map(|e| std::path::PathBuf::from(e.path))
+        .collect();
+    v.sort_by_key(|p| get_mtime(p).unwrap_or(0));
+    v.reverse();
+    v
+}
+
+/// 在 dir（None=全部目录）里找“最新修改且带内嵌封面”的音频文件，返回其路径与封面字节。
+/// 与本地列表头封面共用，保证主页本地块与本地列表封面一致。
+pub fn cached_newest_cover(dir: Option<&str>) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    for path in cached_files_by_mtime() {
+        if let Some(dir) = dir {
+            if !path.starts_with(dir) {
+                continue;
+            }
+        }
+        if let Some(bytes) = read_cover_at_path(&path) {
+            return Some((path, bytes));
+        }
+    }
+    None
+}
+
 fn cover_from_tagged(tagged: &lofty::file::TaggedFile) -> Option<Vec<u8>> {
     if let Some(t) = tagged.primary_tag() {
         if let Some(bytes) = cover_bytes_from_tag(t) {
