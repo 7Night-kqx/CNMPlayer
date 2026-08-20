@@ -524,8 +524,43 @@ pub fn peek_shared_future<T>(cover_bytes: &Option<SharedFuture<T>>) -> Option<&T
     cover_bytes.as_ref()?.peek()?.as_ref()
 }
 
+fn build_graphics_picker(protocol: GraphicsProtocol) -> Picker {
+    let Some(configured) = protocol.to_ratatui_protocol() else {
+        return Picker::halfblocks();
+    };
+
+    match Picker::from_query_stdio() {
+        Ok(queried) if queried.protocol_type() == configured => queried,
+        Ok(queried) => {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = queried;
+                Picker::halfblocks()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut queried = queried;
+                queried.set_protocol_type(configured);
+                queried
+            }
+        }
+        Err(_) => {
+            #[cfg(target_os = "windows")]
+            {
+                Picker::halfblocks()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut p = Picker::halfblocks();
+                p.set_protocol_type(configured);
+                p
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn malloc_trim_now() {
-    #[cfg(target_os = "linux")]
     unsafe {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> i32;
@@ -545,6 +580,8 @@ pub struct CoverFetchState {
     size: Size,
     protocol: Option<Arc<Mutex<StatefulProtocol>>>,
     pub square_crop: bool,
+    loaded_key: Option<String>,
+    rebuild_pending: bool,
 }
 
 struct CoverImageCache {
@@ -606,8 +643,131 @@ fn center_crop_square(img: image::DynamicImage) -> image::DynamicImage {
     img.crop_imm(x, y, side, side)
 }
 
+static TILE_DEBUG: OnceLock<bool> = OnceLock::new();
+fn tile_debug_enabled() -> bool {
+    *TILE_DEBUG.get_or_init(|| {
+        !matches!(
+            std::env::var("TMPLAYER_TILE_DEBUG").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// identity of a music.126.net cover URL: path after last '/', minus any query.
+/// NetEase CDN rotation (p3/p4 host swap) must not invalidate cover reuse/cache.
+pub(crate) fn cover_url_basename(url: &str) -> &str {
+    let base = url.rsplit('/').next().unwrap_or(url);
+    base.split('?').next().unwrap_or(base)
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::Hash;
+    bytes.hash(&mut state);
+    state.finish()
+}
+
+#[derive(Default)]
+struct TileStats {
+    loads: u32,
+    load_skip: u32,
+    load_bytes: u32,
+    load_bytes_skip: u32,
+    local_reuse: u32,
+    local_reload: u32,
+    url_reuse: u32,
+    proto_recreate: u32,
+    set_tiles: u32,
+}
+
+static TILE_STATS: OnceLock<Mutex<TileStats>> = OnceLock::new();
+static TILE_STATS_SECS: OnceLock<Option<u64>> = OnceLock::new();
+
+fn tile_stats_mutex() -> &'static Mutex<TileStats> {
+    TILE_STATS.get_or_init(|| Mutex::new(TileStats::default()))
+}
+
+fn tile_stat_inc(f: impl FnOnce(&mut TileStats)) {
+    if let Ok(mut s) = tile_stats_mutex().lock() {
+        f(&mut s);
+    }
+}
+
+fn tile_stats_secs() -> Option<u64> {
+    *TILE_STATS_SECS.get_or_init(|| {
+        std::env::var("TMPLAYER_TILE_STATS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    })
+}
+
+/// Diagnostic print: cumulative tile rebuild/reset statistics (default-on).
+/// Remove after the flicker investigation.
+pub(crate) fn tile_stats_print() {
+    if let Ok(s) = tile_stats_mutex().lock() {
+        eprintln!(
+            "[TILE-STATS] loads={} load_skip={} load_bytes={} load_bytes_skip={} local_reuse={} local_reload={} url_reuse={} proto_recreate={} set_tiles={}",
+            s.loads,
+            s.load_skip,
+            s.load_bytes,
+            s.load_bytes_skip,
+            s.local_reuse,
+            s.local_reload,
+            s.url_reuse,
+            s.proto_recreate,
+            s.set_tiles
+        );
+    }
+}
+
+/// Diagnostic tick (default-on): print cumulative tile stats every ~10s so ANY run's stderr
+/// captures idle-period rebuild activity; optionally auto-exit after `TMPLAYER_TILE_STATS=<secs>`
+/// for a hands-free pure-idle test. Remove after the flicker investigation.
+fn tick_tile_stats() {
+    static TILE_STATS_START: OnceLock<Instant> = OnceLock::new();
+    let start = *TILE_STATS_START.get_or_init(Instant::now);
+    if let Some(secs) = tile_stats_secs()
+        && start.elapsed().as_secs() >= secs
+    {
+        tile_stats_print();
+        std::process::exit(0);
+    }
+    static TILE_STATS_LAST_PRINT: OnceLock<Mutex<Instant>> = OnceLock::new();
+    let last_guard = TILE_STATS_LAST_PRINT.get_or_init(|| Mutex::new(Instant::now()));
+    let should_print = {
+        let mut last = last_guard.lock().unwrap();
+        if last.elapsed().as_secs() >= 10 {
+            *last = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if should_print {
+        tile_stats_print();
+    }
+}
+
 impl CoverFetchState {
     pub fn load(&mut self, api: ApiState, url: String) {
+        let key = cover_url_basename(&url).to_string();
+        if self.loaded_key.as_deref() == Some(key.as_str())
+            && peek_shared_future(&self.image).is_some()
+        {
+            // Same cover already loaded — leave image/protocol untouched so repeated rebuilds
+            // never blank the visible block. (A pending/failed first load still retries.)
+            if tile_debug_enabled() {
+                eprintln!("[TILE] load skip same key={}", key);
+            }
+            tile_stat_inc(|s| s.load_skip += 1);
+            return;
+        }
+        if tile_debug_enabled() {
+            eprintln!("[TILE] load url={} key={}", url, key);
+        }
+        tile_stat_inc(|s| s.loads += 1);
+        self.loaded_key = Some(key);
+        self.rebuild_pending = true;
         if let Some(cached) = get_cached_cover(&url) {
             let fut = futures::future::ready(Some(CoverImage::from_arc(cached)));
             let fut = Box::pin(fut);
@@ -635,10 +795,26 @@ impl CoverFetchState {
         self.image = Some(shot_and_share(fut));
         self.url = Some(url);
         self.size = Size::ZERO;
-        self.protocol = None;
+        // Keep the old protocol until the new frame decodes; render() swaps on rebuild_pending.
     }
 
     pub fn load_bytes(&mut self, bytes: Arc<Vec<u8>>) {
+        let key = format!("bytes:{}", hash_bytes(&bytes));
+        if self.loaded_key.as_deref() == Some(key.as_str())
+            && peek_shared_future(&self.image).is_some()
+        {
+            if tile_debug_enabled() {
+                eprintln!("[TILE] load_bytes skip same key={}", key);
+            }
+            tile_stat_inc(|s| s.load_bytes_skip += 1);
+            return;
+        }
+        if tile_debug_enabled() {
+            eprintln!("[TILE] load_bytes len={}", bytes.len());
+        }
+        tile_stat_inc(|s| s.load_bytes += 1);
+        self.loaded_key = Some(key);
+        self.rebuild_pending = true;
         let square_crop = self.square_crop;
         let fut = async move {
             let image = image::load_from_memory(&bytes).ok();
@@ -656,7 +832,7 @@ impl CoverFetchState {
         let fut = Box::pin(fut);
         self.image = Some(shot_and_share(fut));
         self.size = Size::ZERO;
-        self.protocol = None;
+        // Keep the old protocol until the new frame decodes; render() swaps on rebuild_pending.
     }
 
     pub fn render(
@@ -688,16 +864,42 @@ impl CoverFetchState {
             };
             frame.render_widget(Paragraph::new(ascii).style(text_style), area);
         } else {
-            let Some(img) = peek_shared_future(&self.image) else {
-                return;
-            };
-            if self.protocol.is_none() || (!skip_resize && self.size != area.as_size()) {
-                let (font_w, font_h) = picker.font_size();
-                let target_w = ((area.width as u32) * (font_w as u32)).max(1);
-                let target_h = ((area.height as u32) * (font_h as u32)).max(1);
-                let img = img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle);
-                self.protocol = Some(Arc::new(Mutex::new(picker.new_resize_protocol(img))));
-                self.size = area.as_size();
+            match peek_shared_future(&self.image) {
+                Some(img) => {
+                    if self.rebuild_pending
+                        || self.protocol.is_none()
+                        || (!skip_resize && self.size != area.as_size())
+                    {
+                        if tile_debug_enabled() {
+                            eprintln!(
+                                "[TILE] render protocol recreate area={}x{} size={}x{}",
+                                area.width,
+                                area.height,
+                                self.size.width,
+                                self.size.height
+                            );
+                        }
+                        tile_stat_inc(|s| s.proto_recreate += 1);
+                        let (font_w, font_h) = picker.font_size();
+                        let target_w = ((area.width as u32) * (font_w as u32)).max(1);
+                        let target_h = ((area.height as u32) * (font_h as u32)).max(1);
+                        let img = img.resize_exact(
+                            target_w,
+                            target_h,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        self.protocol = Some(Arc::new(Mutex::new(picker.new_resize_protocol(img))));
+                        self.size = area.as_size();
+                        self.rebuild_pending = false;
+                    }
+                }
+                None => {
+                    // New frame still decoding: keep drawing the previous protocol so the
+                    // visible cover never blanks out during a reload.
+                    if self.protocol.is_none() {
+                        return;
+                    }
+                }
             }
             if let Some(proto) = &self.protocol {
                 let mut proto = proto.lock().unwrap();
@@ -722,6 +924,9 @@ pub struct HomeTile {
     pub title: String,
     pub subtitle: String,
     pub cover: CoverFetchState,
+    /// 本地块封面 bytes 指纹（DefaultHasher）。bytes 未变即沿用既有 cover，
+    /// 避免每次重建都新建待决 future / 重置图形协议导致封面闪动。
+    pub local_cover_sig: Option<u64>,
 }
 
 impl HomeTile {
@@ -731,6 +936,7 @@ impl HomeTile {
             title: "每日推荐".to_string(),
             subtitle: String::new(),
             cover: CoverFetchState::default(),
+            local_cover_sig: None,
         }
     }
 
@@ -747,6 +953,7 @@ impl HomeTile {
             title,
             subtitle,
             cover,
+            local_cover_sig: None,
         }
     }
 
@@ -856,6 +1063,10 @@ impl HomeState {
     }
 
     pub fn set_tiles(&mut self, tiles: Vec<HomeTile>) {
+        if tile_debug_enabled() {
+            eprintln!("[TILE] set_tiles n={}", tiles.len());
+        }
+        tile_stat_inc(|s| s.set_tiles += 1);
         self.pinned_tile_count = tiles.iter().filter(|t| is_pinned_home_tile(t)).count();
         self.tiles = tiles;
         self.focused_idx = 0;
@@ -4491,25 +4702,7 @@ cover_cache_dir,
             }
         }
 
-        if app.config.graphics_protocol == GraphicsProtocol::Kitty {
-            if let Ok(queried) = Picker::from_query_stdio() {
-                if app.config.graphics_protocol.to_ratatui_protocol()
-                    == Some(queried.protocol_type())
-                {
-                    app.graphics_picker = queried;
-                } else {
-                    app.graphics_picker.set_protocol_type(
-                        app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                    );
-                }
-            } else {
-                app.graphics_picker.set_protocol_type(
-                    app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                );
-            }
-        } else if let Some(protocol) = app.config.graphics_protocol.to_ratatui_protocol() {
-            app.graphics_picker.set_protocol_type(protocol);
-        }
+        app.graphics_picker = build_graphics_picker(app.config.graphics_protocol);
 
         app.ensure_main_cava();
 
@@ -4598,6 +4791,7 @@ cover_cache_dir,
     }
 
     pub async fn tick(&mut self) {
+        tick_tile_stats();
         self.tick_audio().await;
         self.tick_pending_streaming_seek().await;
         self.tick_cover_fetch();
@@ -4751,10 +4945,6 @@ cover_cache_dir,
         }
 
         base
-    }
-
-    pub fn main_idle_fps(&self) -> u32 {
-        self.config.ui_fps.clamp(4, 12)
     }
 
     fn main_has_spectrum_tail(&self) -> bool {
@@ -8115,7 +8305,9 @@ Err(err) => {
     }
 
     fn cover_cache_path_for_url(&self, url: &str) -> Option<PathBuf> {
-        let key = url.trim();
+        // Normalize to the URL basename so NetEase CDN host rotation (p3/p4) hits the
+        // same on-disk cache entry instead of re-downloading the identical image.
+        let key = cover_url_basename(url).trim();
         if key.is_empty() {
             return None;
         }
@@ -10484,6 +10676,7 @@ async fn match_local_track_online_by_id(
                     let next_protocol = self.config.graphics_protocol.cycle(delta);
                     if next_protocol != self.config.graphics_protocol {
                         self.config.graphics_protocol = next_protocol;
+                        self.graphics_picker = build_graphics_picker(self.config.graphics_protocol);
                         let _ = self.config.save();
                     }
                 }
@@ -13791,6 +13984,7 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
 
         if self.config.graphics_protocol != new_config.graphics_protocol {
             self.config.graphics_protocol = new_config.graphics_protocol;
+            self.graphics_picker = build_graphics_picker(self.config.graphics_protocol);
             changed = true;
         }
 
@@ -14527,11 +14721,11 @@ self.queue_lock().tracks.clear();
                 tiles,
                 self.config.home_more_recommend,
             );
-            let mut pinned = self.build_home_pinned_tiles();
+            let mut pinned = self.build_pinned_tiles_reused();
             pinned.append(&mut prioritized);
             pinned
         } else {
-            let mut pinned = self.build_home_pinned_tiles();
+            let mut pinned = self.build_pinned_tiles_reused();
             pinned.append(&mut tiles);
             pinned
         };
@@ -14554,7 +14748,7 @@ self.queue_lock().tracks.clear();
     }
 
     async fn load_home_fixed_only(&mut self) -> Result<()> {
-        let mut final_tiles = self.build_home_pinned_tiles();
+        let mut final_tiles = self.build_pinned_tiles_reused();
         for tile in &mut final_tiles {
             tile.load_pending_cover(&self.api);
         }
@@ -14622,7 +14816,7 @@ self.queue_lock().tracks.clear();
                         }
                     }
                 };
-                let mut tile = match &pinned.local_dir {
+                tiles.push(match &pinned.local_dir {
                     Some(dir) => HomeTile::from_recommendation(
                         Some(format!("pin:local:{}", dir)),
                         pinned.title.clone(),
@@ -14635,11 +14829,7 @@ self.queue_lock().tracks.clear();
                         subtitle,
                         None,
                     ),
-                };
-                if let Some(bytes) = self.pinned_local_cover(pinned.local_dir.as_deref()) {
-                    tile.cover.load_bytes(Arc::new(bytes));
-                }
-                tiles.push(tile);
+                });
             }
         }
         tiles
@@ -14652,30 +14842,7 @@ self.queue_lock().tracks.clear();
     }
 
     fn rebuild_home_pinned_tiles(&mut self) {
-        let mut existing_covers: HashMap<String, CoverFetchState> = self
-            .home
-            .tiles
-            .iter()
-            .filter(|t| is_pinned_home_tile(t))
-            .filter_map(|t| t.id.clone().map(|id| (id, t.cover.clone())))
-            .collect();
-
-        let mut tiles = self.build_home_pinned_tiles();
-        for tile in &mut tiles {
-            if is_pinned_home_tile(tile) {
-                if let Some(id) = tile.id.as_deref() {
-                    if let Some(cover) = existing_covers.remove(id) {
-                        if cover.url.as_deref() == tile.cover.url.as_deref() {
-                            tile.cover = cover;
-                        }
-                    }
-                }
-            }
-        }
-        for tile in &mut tiles {
-            tile.load_pending_cover(&self.api);
-        }
-
+        let mut tiles = self.build_pinned_tiles_reused();
         let rest: Vec<HomeTile> = self
             .home
             .tiles
@@ -14687,6 +14854,82 @@ self.queue_lock().tracks.clear();
             tiles.push(HomeTile::placeholder_daily());
         }
         self.home.set_tiles(tiles);
+    }
+
+    /// 重建 pinned 块并复用已加载封面的统一入口。本地块（无 URL）按封面 bytes
+    /// 指纹判断是否真的变化：未变化直接沿用既有 CoverFetchState（future/协议
+    /// 原样保留，杜绝图形协议重传闪动），变化了才重新 load_bytes。
+    fn build_pinned_tiles_reused(&mut self) -> Vec<HomeTile> {
+        let mut existing: HashMap<String, (Option<String>, Option<u64>, CoverFetchState)> = self
+            .home
+            .tiles
+            .iter()
+            .filter(|t| is_pinned_home_tile(t))
+            .filter_map(|t| {
+                t.id.clone().map(|id| {
+                    (
+                        id,
+                        (t.cover.url.clone(), t.local_cover_sig, t.cover.clone()),
+                    )
+                })
+            })
+            .collect();
+
+        let mut tiles = self.build_home_pinned_tiles();
+        for tile in &mut tiles {
+            let Some(id) = tile.id.as_deref() else {
+                continue;
+            };
+            if tile.cover.url.is_none() {
+                // 本地块：读盘取 bytes，指纹相同则沿用旧 cover，不同才刷新。
+                let Some(dir) = home_pinned_local_dir(id) else {
+                    continue;
+                };
+                if let Some(bytes) = self.pinned_local_cover(dir) {
+                    let sig = hash_bytes(&bytes);
+                    let (old_sig, old_cover) = match existing.remove(id) {
+                        Some((_, s, c)) => (s, Some(c)),
+                        None => (None, None),
+                    };
+                    if old_sig == Some(sig) {
+                        if let Some(cover) = old_cover {
+                            tile.cover = cover;
+                            tile.local_cover_sig = old_sig;
+                        }
+                        if tile_debug_enabled() {
+                            eprintln!("[TILE] local reuse id={}", id);
+                        }
+                        tile_stat_inc(|s| s.local_reuse += 1);
+                        continue;
+                    }
+                    if tile_debug_enabled() {
+                        eprintln!("[TILE] local reload id={} old_sig={:?} new_sig={}", id, old_sig, sig);
+                    }
+                    tile_stat_inc(|s| s.local_reload += 1);
+                    tile.local_cover_sig = Some(sig);
+                    tile.cover.load_bytes(Arc::new(bytes));
+                } else if let Some((_, _, cover)) = existing.remove(id) {
+                    // 磁盘暂不可读：沿用最后一张封面，避免闪成空白。
+                    tile.cover = cover;
+                }
+                continue;
+            }
+            if let Some((_, _, cover)) = existing.remove(id).filter(|(old_url, _, _)| {
+                match (old_url.as_deref(), tile.cover.url.as_deref()) {
+                    (Some(a), Some(b)) => cover_url_basename(a) == cover_url_basename(b),
+                    _ => false,
+                }
+            }) {
+                tile.cover = cover;
+                if tile_debug_enabled() {
+                    eprintln!("[TILE] url reuse id={}", id);
+                }
+                tile_stat_inc(|s| s.url_reuse += 1);
+                continue;
+            }
+            tile.load_pending_cover(&self.api);
+        }
+        tiles
     }
 
     fn prepare_sidebar_pin(&mut self) {
@@ -19414,6 +19657,17 @@ fn is_pinned_home_tile(tile: &HomeTile) -> bool {
         .as_deref()
         .map(|id| id.starts_with("pin:pl:") || id.starts_with("pin:local:"))
         .unwrap_or(false)
+}
+
+/// 从 `pin:local:{dir}`（`pin:local:*` = 全部目录）解析出 `pinned_local_cover` 的 dir 参数。
+fn home_pinned_local_dir(id: &str) -> Option<Option<&str>> {
+    id.strip_prefix("pin:local:").map(|dir| {
+        if dir == "*" {
+            None
+        } else {
+            Some(dir)
+        }
+    })
 }
 
 fn prioritize_home_tiles(

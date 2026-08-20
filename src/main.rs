@@ -59,10 +59,23 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
     Ok(())
 }
 
+/// Linux 下保持 `/tmp/cnmplayer-cover`（GNOME 扩展读取契约）；其他平台落系统临时目录。
+fn cover_file_path() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::PathBuf::from("/tmp/cnmplayer-cover")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir().join("cnmplayer-cover")
+    }
+}
+
 fn write_cover_file(bytes: &[u8]) {
-    let tmp = "/tmp/cnmplayer-cover.tmp";
-    if std::fs::write(tmp, bytes).is_ok() {
-        let _ = std::fs::rename(tmp, "/tmp/cnmplayer-cover");
+    let path = cover_file_path();
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -130,7 +143,7 @@ fn write_host_ipc_state(app: &mut App) {
         match cover_arc {
             Some(bytes) => write_cover_file(&bytes),
             None => {
-                let _ = std::fs::remove_file("/tmp/cnmplayer-cover");
+                let _ = std::fs::remove_file(cover_file_path());
             }
         }
     }
@@ -206,12 +219,16 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
         }
 
         let animating = app.main_should_continuous_redraw();
-        let target_fps = if animating {
-            app.main_active_fps()
+        let frame_dt = if animating {
+            let fps = app.main_active_fps();
+            Duration::from_millis((1000_u64 / u64::from(fps.max(1))).max(8))
         } else {
-            app.main_idle_fps()
+            // Host pages: event-driven + one 1s redraw (progress bar cadence). No more
+            // 4-12fps idle redraw churn — Windows Terminal re-composites sixel overlay
+            // tiles on every received frame, which is the source of the static
+            // home-tile cover flicker.
+            Duration::from_secs(1)
         };
-        let frame_dt = Duration::from_millis((1000_u64 / u64::from(target_fps.max(1))).max(8));
 
         if needs_redraw || last_draw_at.elapsed() >= frame_dt {
             terminal.draw(|frame| {
@@ -222,6 +239,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
             needs_redraw = false;
             if app.should_quit {
                 app.persist_playback_memory_on_exit();
+                crate::app::tile_stats_print();
                 break;
             }
         }

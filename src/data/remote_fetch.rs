@@ -1,5 +1,6 @@
 use crate::app::state::LyricLine;
 use crate::data::metadata::{merge_lyric_subtitles, parse_lrc, parse_plain_lyrics};
+#[cfg(not(target_os = "windows"))]
 use chromaprint::Chromaprint;
 use image::GenericImageView;
 use serde::Deserialize;
@@ -200,6 +201,8 @@ pub(crate) fn process_request(req: RemoteFetchRequest) -> Option<RemoteFetchResu
 
     match req.preferred_source {
         FetchSource::Auto => {
+            // AcoustID 指纹(Chromaprint C 库)仅非 Windows 平台可用。
+            #[cfg(not(target_os = "windows"))]
             if metadata_missing && req.options.enable_fingerprint && (need_lyrics || need_cover) {
                 if let (Some(path), Some(key)) =
                     (req.path.as_deref(), req.options.acoustid_api_key.as_deref())
@@ -1070,6 +1073,7 @@ fn acoustid_lookup(api_key: &str, fingerprint: &str, duration_secs: u32) -> Opti
     })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn chromaprint_fingerprint(path: &Path) -> Option<(String, u32)> {
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());

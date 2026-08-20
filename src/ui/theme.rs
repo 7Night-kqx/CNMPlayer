@@ -113,19 +113,27 @@ impl Default for Theme {
 }
 
 pub fn detect_color_capability() -> ColorCapability {
-    let colorterm = std::env::var("COLORTERM")
-        .unwrap_or_default()
-        .to_lowercase();
-    if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+    #[cfg(target_os = "windows")]
+    {
         return ColorCapability::TrueColor;
     }
 
-    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
-    if term.contains("256color") {
-        return ColorCapability::Ansi256;
-    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let colorterm = std::env::var("COLORTERM")
+            .unwrap_or_default()
+            .to_lowercase();
+        if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+            return ColorCapability::TrueColor;
+        }
 
-    ColorCapability::NoColor
+        let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+        if term.contains("256color") {
+            return ColorCapability::Ansi256;
+        }
+
+        ColorCapability::NoColor
+    }
 }
 
 fn map_color(cap: ColorCapability, rgb: (u8, u8, u8)) -> Color {

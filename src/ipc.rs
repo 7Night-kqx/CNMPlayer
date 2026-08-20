@@ -1,14 +1,36 @@
 use crate::app::state::LyricLine;
+use std::path::PathBuf;
 use std::time::Duration;
 
-const STATE_FILE: &str = "/tmp/cnmplayer-state.json";
-const CMD_FILE: &str = "/tmp/cnmplayer-cmd";
+/// Linux 下保持 `/tmp`（GNOME 扩展读取契约）；其他平台落到系统临时目录。
+fn state_file() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/tmp/cnmplayer-state.json")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir().join("cnmplayer-state.json")
+    }
+}
+
+fn cmd_file() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/tmp/cnmplayer-cmd")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir().join("cnmplayer-cmd")
+    }
+}
 
 pub fn write_state_json(json: &str) {
-    let tmp = format!("{STATE_FILE}.tmp");
+    let path = state_file();
+    let tmp = format!("{}.tmp", path.display());
     if let Err(e) = std::fs::write(&tmp, json) {
         eprintln!("IPC: failed to write state file: {e}");
-    } else if let Err(e) = std::fs::rename(&tmp, STATE_FILE) {
+    } else if let Err(e) = std::fs::rename(&tmp, path) {
         eprintln!("IPC: failed to rename state file: {e}");
     }
 }
@@ -23,12 +45,13 @@ pub enum IpcCommand {
 }
 
 pub fn read_command() -> Option<IpcCommand> {
-    let content = std::fs::read_to_string(CMD_FILE).ok()?;
+    let cmd_path = cmd_file();
+    let content = std::fs::read_to_string(&cmd_path).ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let _ = std::fs::write(CMD_FILE, "");
+    let _ = std::fs::write(&cmd_path, "");
     match trimmed {
         "play_pause" => Some(IpcCommand::PlayPause),
         "next" => Some(IpcCommand::Next),

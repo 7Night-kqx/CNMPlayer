@@ -15,20 +15,21 @@ pub enum GraphicsProtocol {
     Off,
     #[default]
     Halfblocks,
+    Sixel,
     #[serde(alias = "auto")]
-    #[serde(alias = "sixel")]
     #[serde(alias = "iterm2")]
     #[serde(alias = "kitty")]
     Kitty,
 }
 
 impl GraphicsProtocol {
-    const ALL: [Self; 3] = [Self::Off, Self::Halfblocks, Self::Kitty];
+    const ALL: [Self; 4] = [Self::Off, Self::Halfblocks, Self::Sixel, Self::Kitty];
 
     pub fn to_ratatui_protocol(self) -> Option<ratatui_image::picker::ProtocolType> {
         match self {
             GraphicsProtocol::Off => None,
             GraphicsProtocol::Halfblocks => Some(ratatui_image::picker::ProtocolType::Halfblocks),
+            GraphicsProtocol::Sixel => Some(ratatui_image::picker::ProtocolType::Sixel),
             GraphicsProtocol::Kitty => Some(ratatui_image::picker::ProtocolType::Kitty),
         }
     }
@@ -41,7 +42,8 @@ impl GraphicsProtocol {
         let current = match self {
             GraphicsProtocol::Off => 0,
             GraphicsProtocol::Halfblocks => 1,
-            GraphicsProtocol::Kitty => 2,
+            GraphicsProtocol::Sixel => 2,
+            GraphicsProtocol::Kitty => 3,
         };
         let next = (current as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
         Self::ALL[next]
@@ -51,6 +53,7 @@ impl GraphicsProtocol {
         match self {
             GraphicsProtocol::Off => "off",
             GraphicsProtocol::Halfblocks => "Halfblocks",
+            GraphicsProtocol::Sixel => "Sixel",
             GraphicsProtocol::Kitty => "Kitty",
         }
     }
@@ -1387,7 +1390,7 @@ fn graphics_protocol_needs_save(raw: &str) -> bool {
         return true;
     };
 
-    matches!(value, "auto" | "sixel" | "kitty" | "iterm2")
+    matches!(value, "auto" | "kitty" | "iterm2")
 }
 
 #[cfg(test)]
@@ -1406,7 +1409,7 @@ mod tests {
             ("off", GraphicsProtocol::Off),
             ("halfblocks", GraphicsProtocol::Halfblocks),
             ("auto", GraphicsProtocol::Kitty),
-            ("sixel", GraphicsProtocol::Kitty),
+            ("sixel", GraphicsProtocol::Sixel),
             ("kitty", GraphicsProtocol::Kitty),
             ("iterm2", GraphicsProtocol::Kitty),
         ];

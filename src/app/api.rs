@@ -7,6 +7,8 @@ use anyhow::{Context, Result, anyhow};
 use ncm_api::{ApiClient, ApiResponse, Query};
 use reqwest::Client;
 
+use crate::app::cover_url_basename;
+
 pub(crate) const MAX_COVER_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const COVER_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -680,7 +682,9 @@ let format_type = entry
     }
 
     fn cover_cache_path_for_url(&self, url: &str) -> Option<PathBuf> {
-        let key = url.trim();
+        // Normalize to the URL basename so NetEase CDN host rotation (p3/p4) hits the
+        // same on-disk cache entry instead of re-downloading the identical image.
+        let key = cover_url_basename(url).trim();
         if key.is_empty() {
             return None;
         }

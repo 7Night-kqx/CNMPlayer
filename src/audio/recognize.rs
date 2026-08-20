@@ -2,14 +2,14 @@
 //!
 //! afp.wasm 是 emscripten+embind 混淆模块，`ExtractQueryFP` 无法在 wasmtime
 //! 直接驱动，故指纹经 Node 子进程调用 `fp.cjs` 生成（见 `assets/recognize/`）。
-//! 回环采集用 `pw-record` + `pw-link`（`--target` 采到静音，不可用）。
+//! 回环采集按平台分派：Linux/其他用 `pw-record` + `pw-link`
+//! （`--target` 采到静音，不可用）；Windows 用 WASAPI loopback
+//! （`crate::audio::loopback`），输出格式一致（f32 mono 48kHz raw）。
 
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-use ureq::ResponseExt;
 
 /// 识别结果（来自 audio_match `data.result[0]`）。
 #[derive(Debug, Clone)]
@@ -30,6 +30,8 @@ pub struct RecognitionResult {
 }
 
 /// 探测当前活动的 Audio/Sink（state==running 优先，否则任一 Sink）。
+/// Windows 用 WASAPI loopback（默认渲染设备），无需探测，恒可用。
+#[cfg(not(windows))]
 pub fn detect_active_sink() -> Option<String> {
     let out = Command::new("pw-dump").output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
@@ -51,6 +53,12 @@ pub fn detect_active_sink() -> Option<String> {
         }
     }
     running.or(any)
+}
+
+/// Windows：WASAPI loopback 采集的对象即默认渲染设备，无需探测 sink。
+#[cfg(windows)]
+pub fn detect_active_sink() -> Option<String> {
+    Some("default".to_string())
 }
 
 /// 完整识别流程：采集 ~seconds 秒回环 → 指纹 → 匹配。
@@ -87,6 +95,7 @@ struct CaptureInfo {
     record_started_at: Instant,
 }
 
+#[cfg(not(windows))]
 fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<CaptureInfo, String> {
     let _ = std::fs::remove_file(raw);
     let mut rec = Command::new("pw-record")
@@ -123,6 +132,22 @@ fn capture_loopback(sink: &str, raw: &Path, seconds: u64) -> Result<CaptureInfo,
     let _ = rec.wait();
     let onset_file_sec = detect_audio_onset(raw);
     Ok(CaptureInfo { onset_file_sec, record_started_at })
+}
+
+#[cfg(windows)]
+fn capture_loopback(_sink: &str, raw: &Path, seconds: u64) -> Result<CaptureInfo, String> {
+    let _ = std::fs::remove_file(raw);
+    // WASAPI loopback：录 seconds 秒默认渲染输出，写 f32 mono 48kHz 原始文件。
+    let (samples, record_started_at) =
+        crate::audio::loopback::capture_mono_48k(seconds as f32)
+            .map_err(|e| format!("回环采集失败: {e}"))?;
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    std::fs::write(raw, bytes).map_err(|e| format!("写入采集文件失败: {e}"))?;
+    let onset_file_sec = detect_audio_onset(raw);
+    Ok(CaptureInfo {
+        onset_file_sec,
+        record_started_at,
+    })
 }
 
 /// 在 f32 mono 48kHz 采集文件中定位歌曲起点：首个超过阈值且持续 ~50ms 的样本。

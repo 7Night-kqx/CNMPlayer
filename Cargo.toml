@@ -16,7 +16,7 @@ log = "0.4"
 env_logger = "0.11"
 libc = "0.2"
 ratatui = "0.30"
-ratatui-image = { version = "10", default-features = false, features = ["crossterm", "chafa-dyn"] }
+ratatui-image = { version = "10", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 directories = "6"
 tokio = { version = "1", features = ["full"] }
@@ -33,7 +33,6 @@ base64 = "0.22"
 aes = "0.8"
 ecb = { version = "0.1", features = ["alloc"] }
 ureq = { version = "3", features = ["json"] }
-chromaprint = "0.2"
 
 walkdir = "2"
 rayon = "1"
@@ -44,6 +43,13 @@ chrono = "0.4"
 # 无损 Hi-Res 高清环绕声 flac !VIP
 # 沉浸环绕声 杜比全景声 超清母带 flac !SVIP
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+chromaprint = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.14"
+rustfft = "6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris = "2.0"
