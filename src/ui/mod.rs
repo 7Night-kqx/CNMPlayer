@@ -4,8 +4,30 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
+
+static DRAW_FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bump_draw_frame() {
+    DRAW_FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn draw_frame_index() -> u64 {
+    DRAW_FRAME.load(Ordering::Relaxed)
+}
+
+static COVER_FORCE_RETX: AtomicU64 = AtomicU64::new(0);
+static LAST_OVERLAY_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn cover_force_retx_index() -> u64 {
+    COVER_FORCE_RETX.load(Ordering::Relaxed)
+}
+
+pub(crate) fn bump_cover_force_retx() {
+    COVER_FORCE_RETX.fetch_add(1, Ordering::Relaxed);
+}
 
 pub mod author;
 pub mod borders;
@@ -51,39 +73,65 @@ pub fn draw_settings(frame: &mut Frame, app: &mut App) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    bump_draw_frame();
     frame.render_widget(Clear, frame.area());
 
+    let save_phase_key = if !app.save_metadata_active {
+        0
+    } else {
+        match app.save_metadata_phase {
+            crate::app::SaveMetadataPhase::SourceSelect => 1,
+            crate::app::SaveMetadataPhase::Fetching => 2,
+            crate::app::SaveMetadataPhase::SaveConfirm => 3,
+            crate::app::SaveMetadataPhase::MatchFailed => 4,
+        }
+    };
+    let host_overlay_sig = (
+        app.cloud_match.active,
+        save_phase_key,
+        app.track_detail.is_some(),
+        app.download_confirm.is_some(),
+        app.queue_panel.is_visible(),
+        app.cloud_upload_panel.is_visible(),
+        app.toast.is_some(),
+        app.overlay.is_some(),
+        app.fullscreen_state
+            .as_ref()
+            .map_or(false, |fs| {
+                fs.overlay != crate::app::state::Overlay::None
+            }),
+        app.recognition.active(),
+    );
+
+    {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        host_overlay_sig.hash(&mut h);
+        (
+            app.home.delete_confirm.is_some(),
+            app.home.collect_confirm.is_some(),
+            app.home_sidebar.pin_confirm.is_some(),
+            app.home_sidebar.local_delete_confirm.is_some(),
+            app.home_sidebar.collected_unsubscribe_confirm.is_some(),
+        )
+            .hash(&mut h);
+        let force_sig = h.finish();
+        let prev = LAST_OVERLAY_SIG.swap(force_sig, Ordering::Relaxed);
+        if prev != u64::MAX && prev != force_sig {
+            // A modal that drew text over the sixel covers just opened or closed. The covers
+            // are skip-masked on steady frames (no DCS re-emission), so the modal's last
+            // drawn cells would otherwise stay visible on the covers forever. Bump the
+            // counter to force one retransmission frame which redraws the images on top.
+            COVER_FORCE_RETX.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     if app.page == Page::FullscreenPlayback {
-        let save_phase_key = if !app.save_metadata_active {
-            0
-        } else {
-            match app.save_metadata_phase {
-                crate::app::SaveMetadataPhase::SourceSelect => 1,
-                crate::app::SaveMetadataPhase::Fetching => 2,
-                crate::app::SaveMetadataPhase::SaveConfirm => 3,
-                crate::app::SaveMetadataPhase::MatchFailed => 4,
-            }
-        };
-        let sig = (
-            app.cloud_match.active,
-            save_phase_key,
-            app.track_detail.is_some(),
-            app.download_confirm.is_some(),
-            app.queue_panel.is_visible(),
-            app.cloud_upload_panel.is_visible(),
-            app.toast.is_some(),
-            app.overlay.is_some(),
-            app.fullscreen_state
-                .as_ref()
-                .map_or(false, |fs| {
-                    fs.overlay != crate::app::state::Overlay::None
-                }),
-            app.recognition.active(),
-        );
         if let Some(fs) = app.fullscreen_state.as_mut() {
-            if fs.last_host_overlay_sig != Some(sig) {
+            if fs.last_host_overlay_sig != Some(host_overlay_sig) {
                 fs.kitty_protocol_cache = None;
-                fs.last_host_overlay_sig = Some(sig);
+                fs.last_host_overlay_sig = Some(host_overlay_sig);
             }
         }
     }

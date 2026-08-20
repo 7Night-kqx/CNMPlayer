@@ -34,7 +34,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Paragraph};
 use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::protocol::{StatefulProtocol, StatefulProtocolType};
 use reqwest::{Client, header};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -573,6 +573,9 @@ pub struct CoverFetchState {
     ascii: Option<AsciiFuture>,
     size: Size,
     protocol: Option<Arc<Mutex<StatefulProtocol>>>,
+    last_render_area: Option<Rect>,
+    last_frame_rendered: u64,
+    last_force_retx: u64,
     pub square_crop: bool,
     loaded_key: Option<String>,
     rebuild_pending: bool,
@@ -752,6 +755,7 @@ impl CoverFetchState {
             };
             frame.render_widget(Paragraph::new(ascii).style(text_style), area);
         } else {
+            let mut rebuilt = false;
             match peek_shared_future(&self.image) {
                 Some(img) => {
                     if self.rebuild_pending
@@ -769,6 +773,7 @@ impl CoverFetchState {
                         self.protocol = Some(Arc::new(Mutex::new(picker.new_resize_protocol(img))));
                         self.size = area.as_size();
                         self.rebuild_pending = false;
+                        rebuilt = true;
                     }
                 }
                 None => {
@@ -781,8 +786,42 @@ impl CoverFetchState {
             }
             if let Some(proto) = &self.protocol {
                 let mut proto = proto.lock().unwrap();
-                let widget = StatefulImage::<StatefulProtocol>::default();
-                frame.render_stateful_widget(widget, area, &mut proto);
+                let frame_idx = crate::ui::draw_frame_index();
+                let was_visible_last = self.last_frame_rendered.saturating_add(1) == frame_idx;
+                self.last_frame_rendered = frame_idx;
+                let force_idx = crate::ui::cover_force_retx_index();
+                let force_changed = self.last_force_retx != force_idx;
+                self.last_force_retx = force_idx;
+                let transmit = rebuilt
+                    || !was_visible_last
+                    || force_changed
+                    || self.last_render_area != Some(area);
+                if !transmit && matches!(proto.protocol_type(), StatefulProtocolType::Sixel(_)) {
+                    // Sixel steady-state: ratatui-image stores the whole sixel DCS string in
+                    // the top-left cell symbol (protocol/sixel.rs), so that cell's
+                    // symbol.width() is in the thousands. ratatui-core's diff() then keeps a
+                    // huge `invalidated` window after it (buffer.rs), force re-emitting the
+                    // following cells on *every* frame even when unchanged. When another
+                    // cover's sixel data cell falls inside that window, its full DCS gets
+                    // re-sent to the terminal every frame and the terminal re-decodes it,
+                    // producing the persistent flicker on pages with multiple covers. The
+                    // image is already on screen and persists on the terminal, so mark the
+                    // whole area `skip` instead: the diff emits nothing, the giant window
+                    // disappears, and the next change frame re-transmits the DCS via the
+                    // widget path below.
+                    let buf = frame.buffer_mut();
+                    for y in area.top()..area.bottom() {
+                        for x in area.left()..area.right() {
+                            if let Some(cell) = buf.cell_mut((x, y)) {
+                                cell.set_skip(true);
+                            }
+                        }
+                    }
+                } else {
+                    let widget = StatefulImage::<StatefulProtocol>::default();
+                    frame.render_stateful_widget(widget, area, &mut proto);
+                    self.last_render_area = Some(area);
+                }
             }
         }
     }
@@ -12750,6 +12789,10 @@ async fn match_local_track_online_by_id(
             self.player_bar_cover.size = Size::ZERO;
             self.queue_panel_cover.protocol = None;
             self.queue_panel_cover.size = Size::ZERO;
+            // 同上，sixel 版：退出全屏的首个主页帧，封面 DCS 被整屏关闭遮罩覆盖吞掉，
+            // 而 skip 掩码稳态帧永不重发 → 主页块封面永久空白。过渡结束帧已无遮罩，
+            // 强制重发一次即恢复。
+            crate::ui::bump_cover_force_retx();
         }
         self.fullscreen_transition = None;
     }
