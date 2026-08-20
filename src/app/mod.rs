@@ -559,18 +559,12 @@ fn build_graphics_picker(protocol: GraphicsProtocol) -> Picker {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn malloc_trim_now() {
-    unsafe {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        let _ = malloc_trim(0);
-    }
+    // The global allocator is mimalloc (see main.rs), so the Linux libc
+    // malloc_trim is a no-op for it and RSS only ever grew. mi_collect(true)
+    // makes mimalloc aggressively purge idle pages and return them to the OS.
+    unsafe { libmimalloc_sys::mi_collect(true) };
 }
-
-#[cfg(not(target_os = "linux"))]
-fn malloc_trim_now() {}
 
 #[derive(Clone, Default)]
 pub struct CoverFetchState {
@@ -4189,6 +4183,10 @@ pub liked_song_ids: HashSet<String>,
     main_cava_bars: Vec<f32>,
     main_cava_last_tick: Instant,
     cover_cache_dir: PathBuf,
+    /// Throttle for the periodic cover-cache disk cleanup (tick-based),
+    /// so a long session cannot grow the cover .img files beyond the
+    /// configured cache policy (age/size).
+    last_cover_cache_clean_at: Option<Instant>,
     listen_stats_path: PathBuf,
     listen_stats: ListenStats,
     rich_lyrics_overrides: HashMap<PathBuf, Arc<Vec<LyricLine>>>,
@@ -4364,7 +4362,6 @@ impl App {
         if config.cache.clean_on_startup {
             let _ = cleanup_cache_dir(&cover_cache_dir, &config.cache);
         }
-        eprintln!("[START-DEBUG] +{:?} after cleanup_cache_dir", t_app.elapsed());
         let _ = fs::create_dir_all(&cover_cache_dir);
 
         let (cover_fetch_tx, cover_fetch_req_rx) = unbounded_channel();
@@ -4522,6 +4519,7 @@ cloud_song_ids: HashSet::new(),
             main_cava_bars: vec![0.0; 20],
             main_cava_last_tick: Instant::now(),
 cover_cache_dir,
+            last_cover_cache_clean_at: None,
             listen_stats_path: cache_root.join("listen_stats.json"),
             listen_stats: ListenStats { records: std::collections::HashMap::new() },
             rich_lyrics_overrides: HashMap::new(),
@@ -4674,6 +4672,7 @@ cover_cache_dir,
         self.tick_audio().await;
         self.tick_pending_streaming_seek().await;
         self.tick_cover_fetch();
+        self.tick_cover_cache_cleanup();
         self.tick_lyric_fetch();
         self.tick_cloud_disk_fetch();
         self.tick_recognize();
@@ -8339,6 +8338,25 @@ Err(err) => {
         }
 
         self.maybe_schedule_now_playing_cover_fetch();
+    }
+
+    /// Periodically trim the cover .img disk cache so a long session cannot
+    /// outgrow the configured cache policy (the cover dir is written for every
+    /// refreshed home tile). Runs on a detached thread to avoid stalling the
+    /// main loop, throttled to `COVER_CACHE_CLEAN_INTERVAL`.
+    fn tick_cover_cache_cleanup(&mut self) {
+        const COVER_CACHE_CLEAN_INTERVAL: Duration = Duration::from_secs(300);
+        if let Some(last) = self.last_cover_cache_clean_at {
+            if last.elapsed() < COVER_CACHE_CLEAN_INTERVAL {
+                return;
+            }
+        }
+        self.last_cover_cache_clean_at = Some(Instant::now());
+        let dir = self.cover_cache_dir.clone();
+        let policy = self.config.cache.clone();
+        std::thread::spawn(move || {
+            let _ = cleanup_cache_dir(&dir, &policy);
+        });
     }
 
     fn apply_lyric_fetch_result(&mut self, result: LyricFetchResult) {
