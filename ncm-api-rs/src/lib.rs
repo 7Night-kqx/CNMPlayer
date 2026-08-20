@@ -19,3 +19,4 @@ pub use api::Query;
 pub use api::CloudUploadStage;
 pub use error::NcmError;
 pub use request::{ApiClient, ApiResponse, CryptoType, RequestOption};
+pub use util::device::DeviceInfo;

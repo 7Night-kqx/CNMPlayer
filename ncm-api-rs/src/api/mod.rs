@@ -12,6 +12,7 @@ mod likelist;
 mod lyric;
 mod lyric_new;
 mod scrobble;
+mod scrobble_v1;
 mod song_chorus;
 mod song_detail;
 mod song_downlist;

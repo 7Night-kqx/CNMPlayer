@@ -543,6 +543,20 @@ pub struct Config {
     #[serde(default = "default_scrobble_source")]
     pub scrobble_source: String,
 
+    // ---- 持久设备身份(登录与 NCBL 上报统一,缺失时在 load_or_default 生成一次) ----
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub nmtid: String,
+    #[serde(default)]
+    pub device_model: String,
+    #[serde(default)]
+    pub nnid: String,
+    #[serde(default)]
+    pub nuid: String,
+    #[serde(default)]
+    pub client_sign: String,
+
     #[serde(default, alias = "local_library_dir")]
     pub local_library_dirs: Vec<String>,
 
@@ -1217,6 +1231,12 @@ impl Default for Config {
             keybind_delete_local_dir: default_keybind_delete_local_dir(),
 keybind_add_local_dir: default_keybind_add_local_dir(),
              scrobble_source: default_scrobble_source(),
+             device_id: String::new(),
+             nmtid: String::new(),
+             device_model: String::new(),
+             nnid: String::new(),
+             nuid: String::new(),
+             client_sign: String::new(),
              keybind_pin_home_tile: default_keybind_pin_home_tile(),
             keybind_collect_home_tile: default_keybind_collect_home_tile(),
             page_lyrics: default_page_lyrics(),
@@ -1262,6 +1282,17 @@ impl Config {
             || raw.contains(LEGACY_STARTUP_FOLDER_KEY);
         let graphics_protocol_needs_save = graphics_protocol_needs_save(&raw);
         let mut cfg: Config = toml::from_str(&raw).unwrap_or_default();
+
+        // 首次运行补齐持久设备身份(生成一套并保存,后续保持不变)
+        if cfg.device_id.is_empty() || cfg.nmtid.is_empty() {
+            let dev = crate::data::device_identity();
+            cfg.device_id = dev.device_id;
+            cfg.nmtid = dev.nmtid;
+            cfg.device_model = dev.model;
+            cfg.nnid = dev.nnid;
+            cfg.nuid = dev.nuid;
+            cfg.client_sign = dev.client_sign;
+        }
 
         if cfg.ui_fps == 0 {
             cfg.ui_fps = 30;
@@ -1351,6 +1382,7 @@ impl Config {
             || !raw.contains("player_bar_show_cover")
             || legacy_startup_folder_key_present
             || migrated_legacy_sidebar
+            || !raw.contains("device_id")
         {
             let _ = cfg.save();
         }
@@ -1367,6 +1399,18 @@ impl Config {
         let raw = toml::to_string_pretty(self).unwrap_or_default();
         fs::write(path, raw)?;
         Ok(())
+    }
+
+    /// 从持久化字段构建设备身份(供 ApiClient 使用)
+    pub fn device_info(&self) -> ncm_api::util::device::DeviceInfo {
+        ncm_api::util::device::DeviceInfo {
+            device_id: self.device_id.clone(),
+            nmtid: self.nmtid.clone(),
+            model: self.device_model.clone(),
+            nnid: self.nnid.clone(),
+            nuid: self.nuid.clone(),
+            client_sign: self.client_sign.clone(),
+        }
     }
 
     fn default_path() -> PathBuf {

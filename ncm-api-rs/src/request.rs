@@ -5,7 +5,7 @@ use crate::crypto;
 use crate::error::{NcmError, Result};
 use crate::util::config::*;
 use crate::util::cookie::{cookie_obj_to_string, cookie_to_json};
-use crate::util::device::{generate_device_id, generate_wnmcid, random_hex};
+use crate::util::device::{DeviceInfo, generate_device_id, generate_wnmcid, random_hex};
 use crate::util::ip::generate_random_chinese_ip;
 
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
@@ -97,10 +97,10 @@ pub struct ApiResponse {
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     pub(crate) client: reqwest::Client,
-    cookie: Option<String>,
+    pub(crate) cookie: Option<String>,
     anonymous_token: Option<String>,
-    /// 自定义设备 ID，None 则使用全局默认值
-    device_id: Option<String>,
+    /// 持久设备身份(登录与上报统一),None 则退回全局随机默认值
+    pub(crate) device: Option<DeviceInfo>,
     /// 反向代理地址，设置后请求 URL 的 https:// 会替换为 http://
     pub(crate) proxy_url: Option<String>,
 }
@@ -112,7 +112,7 @@ impl ApiClient {
             client,
             cookie,
             anonymous_token: None,
-            device_id: None,
+            device: None,
             proxy_url: None,
         }
     }
@@ -142,16 +142,17 @@ impl ApiClient {
         self.anonymous_token = Some(token);
     }
 
-    /// 设置自定义设备 ID
-    ///
-    /// 不同客户端实例可使用不同设备 ID，避免共享全局 ID 触发风控
-    pub fn set_device_id(&mut self, device_id: String) {
-        self.device_id = Some(device_id);
+    /// 设置持久设备身份(deviceId/NMTID/model 等,登录与上报统一使用)
+    pub fn set_device(&mut self, device: DeviceInfo) {
+        self.device = Some(device);
     }
 
-    /// 获取当前设备 ID（自定义优先，否则使用全局默认）
+    /// 获取当前设备 ID(持久设备优先,否则使用全局默认)
     fn get_device_id(&self) -> &str {
-        self.device_id.as_deref().unwrap_or(&DEVICE_ID)
+        self.device
+            .as_ref()
+            .map(|d| d.device_id.as_str())
+            .unwrap_or(&DEVICE_ID)
     }
 
     /// 发起 API 请求 - 核心方法
@@ -231,6 +232,16 @@ impl ApiClient {
             cookie_map
                 .entry("NMTID".to_string())
                 .or_insert_with(|| random_hex(8));
+        }
+
+        // 持久设备身份覆盖(登录与上报统一,避免随机/空 deviceId 导致归不到设备)
+        if let Some(ref dev) = self.device {
+            cookie_map.insert("deviceId".to_string(), dev.device_id.clone());
+            cookie_map.insert("NMTID".to_string(), dev.nmtid.clone());
+            cookie_map.insert("mode".to_string(), dev.model.clone());
+            cookie_map.insert("clientSign".to_string(), dev.client_sign.clone());
+            cookie_map.insert("_ntes_nnid".to_string(), dev.nnid.clone());
+            cookie_map.insert("_ntes_nuid".to_string(), dev.nuid.clone());
         }
 
         // 未登录时注入匿名 token

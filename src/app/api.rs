@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use ncm_api::{ApiClient, ApiResponse, Query};
+use ncm_api::{ApiClient, ApiResponse, DeviceInfo, Query};
 use reqwest::Client;
 
 pub(crate) const MAX_COVER_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -32,8 +32,14 @@ pub struct ApiState {
 }
 
 impl ApiState {
-    pub fn new(cookie: Option<String>, http: Client, cover_cache_dir: Option<PathBuf>) -> Result<Self> {
-        let client = ApiClient::new(cookie.clone(), http.clone());
+    pub fn new(
+        cookie: Option<String>,
+        http: Client,
+        cover_cache_dir: Option<PathBuf>,
+        device: DeviceInfo,
+    ) -> Result<Self> {
+        let mut client = ApiClient::new(cookie.clone(), http.clone());
+        client.set_device(device);
 
         Ok(Self {
             client,
@@ -545,62 +551,94 @@ let format_type = entry
         Ok(response)
     }
 
-    pub async fn scrobble(&mut self, song_id: &str, source: &str, source_id: &str, end: &str, duration_secs: i64) -> Result<ApiResponse> {
-        let cookie = self.scrobble_cookie();
-        let query = Query::new()
-            .cookie(&cookie)
-            .param("id", song_id)
-            .param("source", source)
-            .param("sourceid", source_id)
-            .param("end", end)
-            .param("time", &duration_secs.to_string())
-            .domain("https://clientlog.music.163.com");
-        let response = self.client.scrobble(&query).await;
-        match &response {
-            Ok(r) => {
-                let code = r.body.get("code").and_then(|v| v.as_i64()).unwrap_or(r.status);
-                eprintln!("[scrobble] {} song_id={} source={} sourceid={} end={} time={}s code={}", if code == 200 { "OK" } else { "FAIL" }, song_id, source, source_id, end, duration_secs, code);
-            }
-            Err(e) => {
-                eprintln!("[scrobble] ERROR song_id={} source={} sourceid={} end={} err={}", song_id, source, source_id, end, e);
-            }
-        }
-        response.map_err(|e| anyhow::Error::msg(e.to_string()))
-    }
-
-    pub async fn scrobble_startplay(&mut self, song_id: &str, source: &str, source_id: &str) -> Result<ApiResponse> {
-        let cookie = self.scrobble_cookie();
-        let query = Query::new()
-            .cookie(&cookie)
-            .param("id", song_id)
-            .param("source", source)
-            .param("sourceid", source_id)
-            .domain("https://clientlog.music.163.com");
-        let response = self.client.scrobble_startplay(&query).await;
-        match &response {
-            Ok(r) => {
-                let code = r.body.get("code").and_then(|v| v.as_i64()).unwrap_or(r.status);
-                eprintln!("[scrobble] startplay {} song_id={} source={} sourceid={} code={}", if code == 200 { "OK" } else { "FAIL" }, song_id, source, source_id, code);
-            }
-            Err(e) => {
-                eprintln!("[scrobble] startplay ERROR song_id={} source={} sourceid={} err={}", song_id, source, source_id, e);
-            }
-        }
-        response.map_err(|e| anyhow::Error::msg(e.to_string()))
-    }
-
     pub async fn listen_data_today_song(&mut self) -> Result<ApiResponse> {
         let query = self.query_with_cookie();
         let response = self.client.listen_data_today_song(&query).await?;
         Ok(response)
     }
 
-    fn scrobble_cookie(&self) -> String {
+    /// 播放开始上报(桌面客户端 NCBL/PLV 通道) —— cookie 注入 os=pc
+    pub async fn scrobble_v1_plv(
+        &mut self,
+        song_id: &str,
+        source: &str,
+        source_id: &str,
+        total_secs: i64,
+        level: &str,
+    ) -> Result<ApiResponse> {
+        let cookie = self.scrobble_v1_cookie();
+        let query = Query::new()
+            .cookie(&cookie)
+            .param("id", song_id)
+            .param("total", &total_secs.to_string())
+            .param("source", source)
+            .param("sourceid", source_id)
+            .param("bitrate", "320")
+            .param("level", level);
+        let response = self.client.scrobble_v1_plv(&query).await;
+        match &response {
+            Ok(r) => {
+                let code = r.body.get("code").and_then(|v| v.as_i64()).unwrap_or(r.status);
+                let file = r.body.get("_fileName").and_then(|v| v.as_str()).unwrap_or("?");
+                let ok = code == 200;
+                eprintln!(
+                    "[scrobble] NCBL PLV {} song_id={} source={} sourceid={} total={}s file={} code={}",
+                    if ok { "OK" } else { "FAIL" },
+                    song_id, source, source_id, total_secs, file, code
+                );
+            }
+            Err(e) => {
+                eprintln!("[scrobble] NCBL PLV ERROR song_id={} err={}", song_id, e);
+            }
+        }
+        response.map_err(|e| anyhow::Error::msg(e.to_string()))
+    }
+
+    /// 播放结束上报(桌面客户端 NCBL/PLD 通道) —— cookie 注入 os=pc
+    pub async fn scrobble_v1_pld(
+        &mut self,
+        song_id: &str,
+        source: &str,
+        source_id: &str,
+        played_secs: i64,
+        total_secs: i64,
+        level: &str,
+    ) -> Result<ApiResponse> {
+        let cookie = self.scrobble_v1_cookie();
+        let query = Query::new()
+            .cookie(&cookie)
+            .param("id", song_id)
+            .param("time", &played_secs.to_string())
+            .param("total", &total_secs.to_string())
+            .param("source", source)
+            .param("sourceid", source_id)
+            .param("bitrate", "320")
+            .param("level", level);
+        let response = self.client.scrobble_v1_pld(&query).await;
+        match &response {
+            Ok(r) => {
+                let code = r.body.get("code").and_then(|v| v.as_i64()).unwrap_or(r.status);
+                let file = r.body.get("_fileName").and_then(|v| v.as_str()).unwrap_or("?");
+                let ok = code == 200;
+                eprintln!(
+                    "[scrobble] NCBL PLD {} song_id={} source={} sourceid={} played={}s total={}s file={} code={}",
+                    if ok { "OK" } else { "FAIL" },
+                    song_id, source, source_id, played_secs, total_secs, file, code
+                );
+            }
+            Err(e) => {
+                eprintln!("[scrobble] NCBL PLD ERROR song_id={} err={}", song_id, e);
+            }
+        }
+        response.map_err(|e| anyhow::Error::msg(e.to_string()))
+    }
+
+    fn scrobble_v1_cookie(&self) -> String {
         let mut cookie = self.cookie.clone().unwrap_or_default();
         if !cookie.is_empty() {
-            cookie.push_str("; os=osx");
+            cookie.push_str("; os=pc");
         } else {
-            cookie.push_str("os=osx");
+            cookie.push_str("os=pc");
         }
         cookie
     }

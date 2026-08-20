@@ -4285,6 +4285,7 @@ impl App {
             saved_cookie.clone(),
             http_client.clone(),
             Some(cover_cache_dir.clone()),
+            config.device_info(),
         )?;
 
         let (lyric_fetch_tx, lyric_fetch_req_rx) = unbounded_channel();
@@ -7519,6 +7520,30 @@ cover_cache_dir,
         self.playback_state = runtime;
     }
 
+fn scrobble_level(&self) -> &'static str {
+        self.config.audio_quality.as_api_level()
+    }
+
+    /// 播放开始上报(桌面客户端 NCBL/PLV 通道)
+    async fn scrobble_v1_start(&mut self, song_id: &str, total_ms: i64) {
+        let source = self.config.scrobble_source.clone();
+        let level = self.scrobble_level();
+        let _ = self
+            .api
+            .scrobble_v1_plv(song_id, &source, "", total_ms / 1000, level)
+            .await;
+    }
+
+    /// 播放结束上报(桌面客户端 NCBL/PLD 通道)
+    async fn scrobble_v1_end(&mut self, song_id: &str, played_secs: i64, total_ms: i64) {
+        let source = self.config.scrobble_source.clone();
+        let level = self.scrobble_level();
+        let _ = self
+            .api
+            .scrobble_v1_pld(song_id, &source, "", played_secs, total_ms / 1000, level)
+            .await;
+    }
+
 async fn play_next_after_finish(&mut self) {
          let len = self.queue_lock().tracks.len();
          let duration = self.scrobble_start_time.map(|start| start.elapsed().as_secs() as i64).unwrap_or(0);
@@ -7526,8 +7551,8 @@ async fn play_next_after_finish(&mut self) {
          let scrobble_song_id = self.scrobble_online_song_id.clone();
          if len == 0 {
              if let Some(track) = self.now_playing.take() {
-                 let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
-                 let _ = self.api.scrobble(song_id, &self.config.scrobble_source, "", "playend", duration).await;
+                let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
+                self.scrobble_v1_end(song_id, duration, track.duration_ms).await;
              }
              self.scrobble_start_time = None;
              self.scrobble_online_song_id = None;
@@ -7548,8 +7573,8 @@ async fn play_next_after_finish(&mut self) {
          });
          if let Some(idx) = next_up_index {
              if let Some(track) = self.now_playing.take() {
-                 let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
-                 let _ = self.api.scrobble(song_id, &self.config.scrobble_source, "", "playend", duration).await;
+                let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
+                self.scrobble_v1_end(song_id, duration, track.duration_ms).await;
              }
              self.scrobble_start_time = None;
              self.scrobble_online_song_id = None;
@@ -7575,16 +7600,16 @@ async fn play_next_after_finish(&mut self) {
 
          if let Some(index) = target {
              if let Some(track) = self.now_playing.take() {
-                 let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
-                 let _ = self.api.scrobble(song_id, &self.config.scrobble_source, "", "playend", duration).await;
+                let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
+                self.scrobble_v1_end(song_id, duration, track.duration_ms).await;
              }
              self.scrobble_start_time = None;
              self.scrobble_online_song_id = None;
              self.play_queue_index(index, false).await;
          } else {
              if let Some(track) = self.now_playing.take() {
-                 let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
-                 let _ = self.api.scrobble(song_id, &self.config.scrobble_source, "", "playend", duration).await;
+                let song_id = scrobble_song_id.as_deref().unwrap_or(&track.song_id);
+                self.scrobble_v1_end(song_id, duration, track.duration_ms).await;
              }
              self.scrobble_start_time = None;
              self.scrobble_online_song_id = None;
@@ -7602,16 +7627,16 @@ async fn play_queue_index(&mut self, index: usize, announce: bool) {
          self.last_streaming_seek_at = None;
 
 // Send playend for the currently playing song before switching.
-          let (prev_song_id, prev_duration) = if let Some(current) = self.now_playing.as_ref() {
+          let (prev_song_id, prev_duration, prev_total_ms) = if let Some(current) = self.now_playing.as_ref() {
               let song_id = self.scrobble_online_song_id.as_deref().unwrap_or(&current.song_id).to_string();
               let duration = self.scrobble_start_time.map(|start| start.elapsed().as_secs() as i64).unwrap_or(0);
-              (Some(song_id), duration)
+              (Some(song_id), duration, current.duration_ms)
           } else {
-              (None, 0)
+              (None, 0, 0)
           };
            self.accumulate_today_listen(prev_duration);
            if let Some(ref sid) = prev_song_id {
-              let _ = self.api.scrobble(sid, &self.config.scrobble_source, "", "playend", prev_duration).await;
+              self.scrobble_v1_end(sid, prev_duration, prev_total_ms).await;
           }
           self.scrobble_start_time = None;
           self.scrobble_online_song_id = None;
@@ -7649,7 +7674,9 @@ async fn play_queue_index(&mut self, index: usize, announce: bool) {
 self.trim_non_current_cover_memory(index);
         self.now_playing = Some(enriched.clone());
         if let Some(track) = self.now_playing.as_ref() {
-            let _ = self.api.scrobble_startplay(&track.song_id, &self.config.scrobble_source, "").await;
+            let sid = track.song_id.clone();
+            let dur = track.duration_ms;
+            self.scrobble_v1_start(&sid, dur).await;
         }
         self.scrobble_start_time = Some(Instant::now());
         self.refresh_now_playing_like_state().await;
@@ -8069,11 +8096,12 @@ let fail = move |err, app: &mut Self| {
 
         let now_announce_title = now.title.clone();
         let now_announce_artist = now.artist.clone();
+        let now_total_ms = now.duration_ms;
         self.now_playing = Some(now);
         self.refresh_now_playing_like_state().await;
         self.scrobble_start_time = Some(Instant::now());
         if let Some(ref online_id) = online_match.as_ref().map(|m| m.0.clone()) {
-            let _ = self.api.scrobble_startplay(online_id, &self.config.scrobble_source, "").await;
+            self.scrobble_v1_start(online_id, now_total_ms).await;
         }
         self.queue_lock().index = Some(index);
         self.queue_lock().next_up_song_id = None;
