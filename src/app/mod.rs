@@ -643,16 +643,6 @@ fn center_crop_square(img: image::DynamicImage) -> image::DynamicImage {
     img.crop_imm(x, y, side, side)
 }
 
-static TILE_DEBUG: OnceLock<bool> = OnceLock::new();
-fn tile_debug_enabled() -> bool {
-    *TILE_DEBUG.get_or_init(|| {
-        !matches!(
-            std::env::var("TMPLAYER_TILE_DEBUG").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
-}
-
 /// identity of a music.126.net cover URL: path after last '/', minus any query.
 /// NetEase CDN rotation (p3/p4 host swap) must not invalidate cover reuse/cache.
 pub(crate) fn cover_url_basename(url: &str) -> &str {
@@ -667,87 +657,6 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     state.finish()
 }
 
-#[derive(Default)]
-struct TileStats {
-    loads: u32,
-    load_skip: u32,
-    load_bytes: u32,
-    load_bytes_skip: u32,
-    local_reuse: u32,
-    local_reload: u32,
-    url_reuse: u32,
-    proto_recreate: u32,
-    set_tiles: u32,
-}
-
-static TILE_STATS: OnceLock<Mutex<TileStats>> = OnceLock::new();
-static TILE_STATS_SECS: OnceLock<Option<u64>> = OnceLock::new();
-
-fn tile_stats_mutex() -> &'static Mutex<TileStats> {
-    TILE_STATS.get_or_init(|| Mutex::new(TileStats::default()))
-}
-
-fn tile_stat_inc(f: impl FnOnce(&mut TileStats)) {
-    if let Ok(mut s) = tile_stats_mutex().lock() {
-        f(&mut s);
-    }
-}
-
-fn tile_stats_secs() -> Option<u64> {
-    *TILE_STATS_SECS.get_or_init(|| {
-        std::env::var("TMPLAYER_TILE_STATS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-    })
-}
-
-/// Diagnostic print: cumulative tile rebuild/reset statistics (default-on).
-/// Remove after the flicker investigation.
-pub(crate) fn tile_stats_print() {
-    if let Ok(s) = tile_stats_mutex().lock() {
-        eprintln!(
-            "[TILE-STATS] loads={} load_skip={} load_bytes={} load_bytes_skip={} local_reuse={} local_reload={} url_reuse={} proto_recreate={} set_tiles={}",
-            s.loads,
-            s.load_skip,
-            s.load_bytes,
-            s.load_bytes_skip,
-            s.local_reuse,
-            s.local_reload,
-            s.url_reuse,
-            s.proto_recreate,
-            s.set_tiles
-        );
-    }
-}
-
-/// Diagnostic tick (default-on): print cumulative tile stats every ~10s so ANY run's stderr
-/// captures idle-period rebuild activity; optionally auto-exit after `TMPLAYER_TILE_STATS=<secs>`
-/// for a hands-free pure-idle test. Remove after the flicker investigation.
-fn tick_tile_stats() {
-    static TILE_STATS_START: OnceLock<Instant> = OnceLock::new();
-    let start = *TILE_STATS_START.get_or_init(Instant::now);
-    if let Some(secs) = tile_stats_secs()
-        && start.elapsed().as_secs() >= secs
-    {
-        tile_stats_print();
-        std::process::exit(0);
-    }
-    static TILE_STATS_LAST_PRINT: OnceLock<Mutex<Instant>> = OnceLock::new();
-    let last_guard = TILE_STATS_LAST_PRINT.get_or_init(|| Mutex::new(Instant::now()));
-    let should_print = {
-        let mut last = last_guard.lock().unwrap();
-        if last.elapsed().as_secs() >= 10 {
-            *last = Instant::now();
-            true
-        } else {
-            false
-        }
-    };
-    if should_print {
-        tile_stats_print();
-    }
-}
-
 impl CoverFetchState {
     pub fn load(&mut self, api: ApiState, url: String) {
         let key = cover_url_basename(&url).to_string();
@@ -756,16 +665,8 @@ impl CoverFetchState {
         {
             // Same cover already loaded — leave image/protocol untouched so repeated rebuilds
             // never blank the visible block. (A pending/failed first load still retries.)
-            if tile_debug_enabled() {
-                eprintln!("[TILE] load skip same key={}", key);
-            }
-            tile_stat_inc(|s| s.load_skip += 1);
             return;
         }
-        if tile_debug_enabled() {
-            eprintln!("[TILE] load url={} key={}", url, key);
-        }
-        tile_stat_inc(|s| s.loads += 1);
         self.loaded_key = Some(key);
         self.rebuild_pending = true;
         if let Some(cached) = get_cached_cover(&url) {
@@ -803,16 +704,9 @@ impl CoverFetchState {
         if self.loaded_key.as_deref() == Some(key.as_str())
             && peek_shared_future(&self.image).is_some()
         {
-            if tile_debug_enabled() {
-                eprintln!("[TILE] load_bytes skip same key={}", key);
-            }
-            tile_stat_inc(|s| s.load_bytes_skip += 1);
+            // Same bytes already loaded — keep image/protocol untouched.
             return;
         }
-        if tile_debug_enabled() {
-            eprintln!("[TILE] load_bytes len={}", bytes.len());
-        }
-        tile_stat_inc(|s| s.load_bytes += 1);
         self.loaded_key = Some(key);
         self.rebuild_pending = true;
         let square_crop = self.square_crop;
@@ -870,16 +764,6 @@ impl CoverFetchState {
                         || self.protocol.is_none()
                         || (!skip_resize && self.size != area.as_size())
                     {
-                        if tile_debug_enabled() {
-                            eprintln!(
-                                "[TILE] render protocol recreate area={}x{} size={}x{}",
-                                area.width,
-                                area.height,
-                                self.size.width,
-                                self.size.height
-                            );
-                        }
-                        tile_stat_inc(|s| s.proto_recreate += 1);
                         let (font_w, font_h) = picker.font_size();
                         let target_w = ((area.width as u32) * (font_w as u32)).max(1);
                         let target_h = ((area.height as u32) * (font_h as u32)).max(1);
@@ -1063,10 +947,6 @@ impl HomeState {
     }
 
     pub fn set_tiles(&mut self, tiles: Vec<HomeTile>) {
-        if tile_debug_enabled() {
-            eprintln!("[TILE] set_tiles n={}", tiles.len());
-        }
-        tile_stat_inc(|s| s.set_tiles += 1);
         self.pinned_tile_count = tiles.iter().filter(|t| is_pinned_home_tile(t)).count();
         self.tiles = tiles;
         self.focused_idx = 0;
@@ -4791,7 +4671,6 @@ cover_cache_dir,
     }
 
     pub async fn tick(&mut self) {
-        tick_tile_stats();
         self.tick_audio().await;
         self.tick_pending_streaming_seek().await;
         self.tick_cover_fetch();
@@ -14896,16 +14775,8 @@ self.queue_lock().tracks.clear();
                             tile.cover = cover;
                             tile.local_cover_sig = old_sig;
                         }
-                        if tile_debug_enabled() {
-                            eprintln!("[TILE] local reuse id={}", id);
-                        }
-                        tile_stat_inc(|s| s.local_reuse += 1);
                         continue;
                     }
-                    if tile_debug_enabled() {
-                        eprintln!("[TILE] local reload id={} old_sig={:?} new_sig={}", id, old_sig, sig);
-                    }
-                    tile_stat_inc(|s| s.local_reload += 1);
                     tile.local_cover_sig = Some(sig);
                     tile.cover.load_bytes(Arc::new(bytes));
                 } else if let Some((_, _, cover)) = existing.remove(id) {
@@ -14921,10 +14792,6 @@ self.queue_lock().tracks.clear();
                 }
             }) {
                 tile.cover = cover;
-                if tile_debug_enabled() {
-                    eprintln!("[TILE] url reuse id={}", id);
-                }
-                tile_stat_inc(|s| s.url_reuse += 1);
                 continue;
             }
             tile.load_pending_cover(&self.api);

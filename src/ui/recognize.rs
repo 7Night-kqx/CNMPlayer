@@ -45,11 +45,7 @@ pub fn draw_recognize_overlay(frame: &mut Frame, app: &mut App) {
         RecognitionPhase::Idle => return,
     };
 
-    let mask_style = if app.config.transparent_background {
-        Style::default()
-    } else {
-        Style::default().bg(app.theme.color_base())
-    };
+    let mask_style = crate::ui::dim_mask_style(app);
     frame.render_widget(Block::default().style(mask_style), full);
 
     let h = match &dialog {

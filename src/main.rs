@@ -239,7 +239,6 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
             needs_redraw = false;
             if app.should_quit {
                 app.persist_playback_memory_on_exit();
-                crate::app::tile_stats_print();
                 break;
             }
         }

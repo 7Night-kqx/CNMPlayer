@@ -366,6 +366,19 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines.to_vec()).style(dialog_style), inner);
 }
 
+/// 全屏弹窗遮罩样式。halfblocks 下图片=文本单元格，遮罩会把它涂成黑块
+/// （halfblocks 无独立图形层、无法压暗图片），故与 transparent_background 一样跳过。
+pub(crate) fn dim_mask_style(app: &App) -> Style {
+    if app.config.transparent_background
+        || app.graphics_picker.protocol_type()
+            == ratatui_image::picker::ProtocolType::Halfblocks
+    {
+        Style::default()
+    } else {
+        Style::default().bg(app.theme.color_base())
+    }
+}
+
 pub fn format_file_size(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)

@@ -17,13 +17,19 @@ pub enum GraphicsProtocol {
     Halfblocks,
     Sixel,
     #[serde(alias = "auto")]
-    #[serde(alias = "iterm2")]
     #[serde(alias = "kitty")]
     Kitty,
+    Iterm2,
 }
 
 impl GraphicsProtocol {
-    const ALL: [Self; 4] = [Self::Off, Self::Halfblocks, Self::Sixel, Self::Kitty];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Halfblocks,
+        Self::Sixel,
+        Self::Kitty,
+        Self::Iterm2,
+    ];
 
     pub fn to_ratatui_protocol(self) -> Option<ratatui_image::picker::ProtocolType> {
         match self {
@@ -31,6 +37,7 @@ impl GraphicsProtocol {
             GraphicsProtocol::Halfblocks => Some(ratatui_image::picker::ProtocolType::Halfblocks),
             GraphicsProtocol::Sixel => Some(ratatui_image::picker::ProtocolType::Sixel),
             GraphicsProtocol::Kitty => Some(ratatui_image::picker::ProtocolType::Kitty),
+            GraphicsProtocol::Iterm2 => Some(ratatui_image::picker::ProtocolType::Iterm2),
         }
     }
 
@@ -44,6 +51,7 @@ impl GraphicsProtocol {
             GraphicsProtocol::Halfblocks => 1,
             GraphicsProtocol::Sixel => 2,
             GraphicsProtocol::Kitty => 3,
+            GraphicsProtocol::Iterm2 => 4,
         };
         let next = (current as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
         Self::ALL[next]
@@ -55,6 +63,7 @@ impl GraphicsProtocol {
             GraphicsProtocol::Halfblocks => "Halfblocks",
             GraphicsProtocol::Sixel => "Sixel",
             GraphicsProtocol::Kitty => "Kitty",
+            GraphicsProtocol::Iterm2 => "iTerm2",
         }
     }
 }
@@ -1390,7 +1399,7 @@ fn graphics_protocol_needs_save(raw: &str) -> bool {
         return true;
     };
 
-    matches!(value, "auto" | "kitty" | "iterm2")
+    matches!(value, "auto" | "kitty")
 }
 
 #[cfg(test)]
@@ -1411,7 +1420,7 @@ mod tests {
             ("auto", GraphicsProtocol::Kitty),
             ("sixel", GraphicsProtocol::Sixel),
             ("kitty", GraphicsProtocol::Kitty),
-            ("iterm2", GraphicsProtocol::Kitty),
+            ("iterm2", GraphicsProtocol::Iterm2),
         ];
 
         for (raw, expected) in cases {

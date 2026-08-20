@@ -23,12 +23,9 @@ pub fn draw_track_detail_overlay(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    // Dim mask: full-screen dark overlay behind the modal
-    let mask_style = if app.config.transparent_background {
-        Style::default()
-    } else {
-        Style::default().bg(app.theme.color_base())
-    };
+    // Dim mask: full-screen dark overlay behind the modal.
+    // halfblocks 下图片=文本单元格，遮罩会把图片涂成黑块，故跳过（见 dim_mask_style）。
+    let mask_style = crate::ui::dim_mask_style(app);
     frame.render_widget(ratatui::widgets::Block::default().style(mask_style), size);
 
     let area = crate::track_detail::modal_area(size);

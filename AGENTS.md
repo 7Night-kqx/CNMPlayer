@@ -96,7 +96,7 @@ cargo build --release            # 发布构建 → ./target/release/cnmplayer
 
 ## 重要约定与备注
 
-- 图片协议档位 `off` / `halfblocks` / `sixel` / `kitty`（`sixel` 为独立档位，ratatui-image 内置 `icy_sixel`；`auto/iterm2` 归档 `kitty`）；Windows Terminal ≥1.22 支持 Sixel，配置 `sixel` 可用真彩图，低于 1.22 由 `build_graphics_picker` 回退 halfblocks 防乱码
+- 图片协议档位 `off` / `halfblocks` / `sixel` / `kitty` / `iterm2`（`sixel` 为独立档位，ratatui-image 内置 `icy_sixel`；`auto` 归档 `kitty`，`iterm2` 为独立档位；后者 WT 不支持会静默回退 halfblocks）；Windows Terminal ≥1.22 支持 Sixel，配置 `sixel` 可用真彩图，低于 1.22 由 `build_graphics_picker` 回退 halfblocks 防乱码
 - 无独立"专辑页"；专辑搜索结果以歌单页布局展示
 - `Esc`、`Ctrl+K`、`Ctrl+Up/Down` 为固定快捷键，不可重绑
 - 启动时自动补齐缺失配置字段并重写 `config/default.toml`
