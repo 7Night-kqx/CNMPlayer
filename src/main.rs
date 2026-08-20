@@ -27,8 +27,54 @@ use rustls::crypto::ring;
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
+fn redirect_stderr_to_log() {
+    let path = match std::env::var("CNMPLAYER_LOG") {
+        Ok(value) if !value.trim().is_empty() => {
+            if matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+                return;
+            }
+            std::path::PathBuf::from(value)
+        }
+        _ => std::path::PathBuf::from("cnmplayer.log"),
+    };
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+        }
+        use std::os::unix::io::AsRawFd;
+        dup2(file.as_raw_fd(), 2);
+        drop(file);
+    }
+    #[cfg(windows)]
+    {
+        use core::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            unsafe extern "system" {
+                fn SetStdHandle(n_std_handle: u32, handle: *mut c_void) -> i32;
+            }
+            const STD_ERROR_HANDLE: u32 = u32::MAX - 11;
+            SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle() as *mut c_void);
+        }
+        std::mem::forget(file);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    redirect_stderr_to_log();
     ring::default_provider().install_default().unwrap();
     let config = Config::load_or_default()?;
     let theme = ThemeLoader::load(&config.theme).unwrap_or_default();
