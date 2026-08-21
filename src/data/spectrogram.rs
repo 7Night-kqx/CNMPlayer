@@ -11,13 +11,13 @@ use std::process::{Command, Stdio};
 const SPEC_W: u32 = 1600;
 const LPAD: u32 = 60;
 const RPAD: u32 = 90;
-const TPAD: u32 = 60;
+const TPAD: u32 = 80;
 const BPAD: u32 = 40;
 const GAP: i32 = 10;
 const RULER_W: u32 = 10;
-const SMALL_FONT_SIZE: f32 = 13.0;
-const NORMAL_FONT_SIZE: f32 = 14.0;
-const LARGE_FONT_SIZE: f32 = 15.0;
+const SMALL_FONT_SIZE: f32 = 16.0;
+const NORMAL_FONT_SIZE: f32 = 18.0;
+const LARGE_FONT_SIZE: f32 = 20.0;
 const TICK_LEN: f32 = 4.0;
 const MIN_LABEL_SPACING: f32 = 3.0;
 
@@ -223,30 +223,41 @@ fn mono_color(t: f32) -> Rgb<u8> {
     Rgb([v, v, v])
 }
 
+struct FontPair {
+    primary: FontArc,
+    fallback: FontArc,
+}
+
 struct Fonts {
-    small: FontArc,
-    normal: FontArc,
-    large: FontArc,
+    small: FontPair,
+    normal: FontPair,
+    large: FontPair,
 }
 
 fn load_fonts() -> Result<Fonts> {
-    let sans_paths = [
+    let primary_paths = [
         "/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf",
         "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/google-carlito-fonts/Carlito-Regular.ttf",
+    ];
+    let fallback_paths = [
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
     ];
     let mono_paths = [
         "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
     ];
 
-    let font = load_font_from(&sans_paths)
+    let primary = load_font_from(&primary_paths)
         .or_else(|| load_font_from(&mono_paths))
         .context("no font found for spectrogram labels")?;
+    let fallback = load_font_from(&fallback_paths)
+        .unwrap_or_else(|| primary.clone());
+    let pair = FontPair { primary, fallback };
     Ok(Fonts {
-        small: font.clone(),
-        normal: font.clone(),
-        large: font,
+        small: FontPair { primary: pair.primary.clone(), fallback: pair.fallback.clone() },
+        normal: FontPair { primary: pair.primary.clone(), fallback: pair.fallback.clone() },
+        large: pair,
     })
 }
 
@@ -261,40 +272,56 @@ fn load_font_from(paths: &[&str]) -> Option<FontArc> {
     None
 }
 
-fn text_width(font: &FontArc, text: &str, scale: PxScale) -> f32 {
-    let scaled = font.as_scaled(scale);
+fn text_width(pair: &FontPair, text: &str, scale: PxScale) -> f32 {
+    let ps = pair.primary.as_scaled(scale);
+    let fs = pair.fallback.as_scaled(scale);
     let mut width = 0.0f32;
-    let mut prev = None;
+    let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
     for c in text.chars() {
-        let glyph_id = scaled.glyph_id(c);
-        if let Some(prev_id) = prev {
-            width += scaled.kern(prev_id, glyph_id);
+        let gid = ps.glyph_id(c);
+        let (cur_scaled, cur_gid, cur_is_primary) = if gid.0 != 0 {
+            (ps.clone(), gid, true)
+        } else {
+            (fs.clone(), fs.glyph_id(c), false)
+        };
+        if let Some((prev_gid, was_primary)) = prev {
+            if cur_is_primary == was_primary {
+                width += cur_scaled.kern(prev_gid, cur_gid);
+            }
         }
-        width += scaled.h_advance(glyph_id);
-        prev = Some(glyph_id);
+        width += cur_scaled.h_advance(cur_gid);
+        prev = Some((cur_gid, cur_is_primary));
     }
     width
 }
 
 fn draw_text(
     img: &mut RgbImage,
-    font: &FontArc,
+    pair: &FontPair,
     text: &str,
     x: f32,
     y: f32,
     scale: PxScale,
     color: Rgb<u8>,
 ) {
-    let scaled = font.as_scaled(scale);
+    let ps = pair.primary.as_scaled(scale);
+    let fs = pair.fallback.as_scaled(scale);
     let mut cursor_x = x;
-    let mut prev = None;
+    let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
     for c in text.chars() {
-        let glyph_id = scaled.glyph_id(c);
-        if let Some(prev_id) = prev {
-            cursor_x += scaled.kern(prev_id, glyph_id);
+        let gid = ps.glyph_id(c);
+        let (cur_scaled, cur_gid, cur_is_primary) = if gid.0 != 0 {
+            (ps.clone(), gid, true)
+        } else {
+            (fs.clone(), fs.glyph_id(c), false)
+        };
+        if let Some((prev_gid, was_primary)) = prev {
+            if cur_is_primary == was_primary {
+                cursor_x += cur_scaled.kern(prev_gid, cur_gid);
+            }
         }
-        if let Some(outlined) = scaled.outline_glyph(
-            glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, y)),
+        if let Some(outlined) = cur_scaled.outline_glyph(
+            cur_gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, y)),
         ) {
             let px = outlined.px_bounds();
             outlined.draw(|px_x, px_y, coverage| {
@@ -315,8 +342,8 @@ fn draw_text(
                 }
             });
         }
-        cursor_x += scaled.h_advance(glyph_id);
-        prev = Some(glyph_id);
+        cursor_x += cur_scaled.h_advance(cur_gid);
+        prev = Some((cur_gid, cur_is_primary));
     }
 }
 
@@ -615,12 +642,14 @@ pub fn generate_spectrogram_png(
     let mut fft_planner = FftPlanner::<f32>::new();
     let fft = fft_planner.plan_fft_forward(FFT_SIZE);
 
+    let num_bands = FFT_SIZE / 2;
     let mut spec_data: Vec<Vec<f32>> = vec![vec![LRANGE; SPEC_W as usize]; spec_h as usize];
 
     let total_fft_frames = total_samples / FFT_SIZE;
     let frames_per_column = (total_fft_frames as f64 / SPEC_W as f64).max(1.0);
 
     let mut buffer = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
+    let mut band_sums = vec![0.0f64; num_bands];
 
     for col in 0..SPEC_W as usize {
         let center_frame = (col as f64 * frames_per_column) as usize;
@@ -628,8 +657,7 @@ pub fn generate_spectrogram_png(
         let start_frame = center_frame.saturating_sub(half_window);
         let end_frame = (center_frame + half_window).min(total_fft_frames);
 
-        let num_bands = FFT_SIZE / 2;
-        let mut band_sums = vec![0.0f64; num_bands];
+        band_sums.iter_mut().for_each(|x| *x = 0.0);
         let mut count = 0u32;
 
         for frame_idx in start_frame..end_frame {
@@ -704,10 +732,7 @@ pub fn generate_spectrogram_png(
     let normal_scale = PxScale::from(NORMAL_FONT_SIZE);
     let large_scale = PxScale::from(LARGE_FONT_SIZE);
 
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let file_name = path.to_string_lossy().to_string();
 
     let title_y =
         spec_y as f32 - GAP as f32 - NORMAL_FONT_SIZE - GAP as f32 - LARGE_FONT_SIZE;

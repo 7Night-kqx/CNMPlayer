@@ -7,6 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::path::PathBuf;
 
+use ratatui_image::protocol::StatefulProtocol;
+
 pub struct SpectrogramState {
     pub file_path: PathBuf,
     pub image_bytes: Option<Vec<u8>>,
@@ -14,6 +16,8 @@ pub struct SpectrogramState {
     pub palette: Palette,
     pub error: Option<String>,
     pub loading: bool,
+    cached_key: Option<(usize, u16, u16)>,
+    cached_protocol: Option<StatefulProtocol>,
 }
 
 impl SpectrogramState {
@@ -25,6 +29,8 @@ impl SpectrogramState {
             palette: Palette::Sox,
             error: None,
             loading: true,
+            cached_key: None,
+            cached_protocol: None,
         }
     }
 }
@@ -54,8 +60,9 @@ pub fn draw_spectrogram_overlay(frame: &mut Frame, app: &mut App) {
     let inner = block.inner(modal_area);
     frame.render_widget(block, modal_area);
 
-    let Some(state) = app.spectrogram.as_ref() else {
-        return;
+    let mut state = match app.spectrogram.take() {
+        Some(s) => s,
+        None => return,
     };
 
     if let Some(ref err) = state.error {
@@ -74,6 +81,7 @@ pub fn draw_spectrogram_overlay(frame: &mut Frame, app: &mut App) {
             )),
         ];
         frame.render_widget(Paragraph::new(lines), inner);
+        app.spectrogram = Some(state);
         return;
     }
 
@@ -89,11 +97,13 @@ pub fn draw_spectrogram_overlay(frame: &mut Frame, app: &mut App) {
             ))),
             inner,
         );
+        app.spectrogram = Some(state);
         return;
     }
 
     if let Some(ref image_bytes) = state.image_bytes {
         if inner.width < 4 || inner.height < 4 {
+            app.spectrogram = Some(state);
             return;
         }
 
@@ -105,20 +115,26 @@ pub fn draw_spectrogram_overlay(frame: &mut Frame, app: &mut App) {
             height: inner.height.saturating_sub(hint_h),
         };
 
-        if let Ok(img) = image::load_from_memory(image_bytes) {
-            let (font_w, font_h) = app.graphics_picker.font_size();
-            let pixel_w = img_area.width as u32 * font_w as u32;
-            let pixel_h = img_area.height as u32 * font_h as u32;
-            let resized = img.resize_exact(
-                pixel_w.max(1),
-                pixel_h.max(1),
-                image::imageops::FilterType::Triangle,
-            );
-            let dyn_img = image::DynamicImage::ImageRgb8(resized.to_rgb8());
-            let protocol = app.graphics_picker.new_resize_protocol(dyn_img);
+        let key = (image_bytes.len(), img_area.width, img_area.height);
+        if state.cached_key != Some(key) {
+            if let Ok(img) = image::load_from_memory(image_bytes) {
+                let (font_w, font_h) = app.graphics_picker.font_size();
+                let pixel_w = img_area.width as u32 * font_w as u32;
+                let pixel_h = img_area.height as u32 * font_h as u32;
+                let resized = img.resize_exact(
+                    pixel_w.max(1),
+                    pixel_h.max(1),
+                    image::imageops::FilterType::Triangle,
+                );
+                let dyn_img = image::DynamicImage::ImageRgb8(resized.to_rgb8());
+                state.cached_protocol = Some(app.graphics_picker.new_resize_protocol(dyn_img));
+                state.cached_key = Some(key);
+            }
+        }
+
+        if let Some(ref mut proto) = state.cached_protocol {
             use ratatui_image::StatefulImage;
-            let mut proto = protocol;
-            frame.render_stateful_widget(StatefulImage::default(), img_area, &mut proto);
+            frame.render_stateful_widget(StatefulImage::default(), img_area, proto);
         }
 
         let hint_style = Style::default().fg(app.theme.color_subtext());
@@ -137,6 +153,8 @@ pub fn draw_spectrogram_overlay(frame: &mut Frame, app: &mut App) {
             hint_area,
         );
     }
+
+    app.spectrogram = Some(state);
 }
 
 pub fn start_spectrogram_generation(
