@@ -4022,6 +4022,8 @@ pub liked_song_ids: HashSet<String>,
     pub recognize_lyrics_loading: bool,
     recognize_lyrics_rx: Option<mpsc::Receiver<RecognizeFetchResult>>,
     pub recognize_cover: CoverFetchState,
+    pub spectrogram: Option<crate::ui::spectrogram::SpectrogramState>,
+    spectrogram_rx: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
     pub playlist_detail_fetch_rx: Option<Receiver<PlaylistTrackFetchResult>>,
     pub playlist_detail_fetch_loading: bool,
     pub playlist_detail_fetch_playlist_id: Option<String>,
@@ -4358,6 +4360,8 @@ cloud_song_ids: HashSet::new(),
             recognize_lyrics_loading: false,
             recognize_lyrics_rx: None,
             recognize_cover: CoverFetchState::default(),
+            spectrogram: None,
+            spectrogram_rx: None,
             playlist_detail_fetch_rx: None,
             playlist_detail_fetch_loading: false,
             playlist_detail_fetch_playlist_id: None,
@@ -4631,6 +4635,7 @@ cover_cache_dir,
         self.tick_fullscreen_state();
         self.tick_fullscreen_transition();
         self.tick_save_metadata_fetch();
+        self.tick_spectrogram();
 
         if self.page == Page::Login && self.login.method == LoginMethod::Qr {
             if self.login.qr_key.trim().is_empty() {
@@ -4838,6 +4843,11 @@ cover_cache_dir,
             && !self.cloud_upload_panel.is_fully_open()
         {
             self.handle_recognize_key(key).await;
+            return;
+        }
+
+        if self.spectrogram.is_some() {
+            self.handle_spectrogram_key(key).await;
             return;
         }
 
@@ -11785,6 +11795,32 @@ async fn match_local_track_online_by_id(
                     }
                 }
             }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                let vis_idx = self.local_library.focused_idx;
+                if let Some(actual_idx) = self.local_library.actual_index(vis_idx) {
+                    if let Some(track) = self.local_library.library.tracks.get(actual_idx) {
+                        let palette = crate::data::spectrogram::Palette::from_str(
+                            &self.config.spectrogram_palette,
+                        );
+                        let window = crate::data::spectrogram::WindowFunction::from_str(
+                            &self.config.spectrogram_window,
+                        );
+                        let mut state = crate::ui::spectrogram::SpectrogramState::new(
+                            track.file_path.clone(),
+                        );
+                        state.palette = palette;
+                        state.window = window;
+                        self.spectrogram = Some(state);
+                        self.spectrogram_rx = Some(
+                            crate::ui::spectrogram::start_spectrogram_generation(
+                                track.file_path.clone(),
+                                palette,
+                                window,
+                            ),
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -16191,6 +16227,77 @@ self.audio_player.stop();
                 }
             }
             RecognitionPhase::Idle => {}
+        }
+    }
+
+    async fn handle_spectrogram_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.spectrogram = None;
+                self.spectrogram_rx = None;
+            }
+            KeyCode::Char('f') | KeyCode::Char('p') => {
+                let (file_path, new_window, new_palette) = {
+                    let Some(state) = self.spectrogram.as_ref() else {
+                        return;
+                    };
+                    let fp = state.file_path.clone();
+                    let w = if key.code == KeyCode::Char('f') { state.window.next() } else { state.window };
+                    let p = if key.code == KeyCode::Char('p') { state.palette.next() } else { state.palette };
+                    (fp, w, p)
+                };
+                if let Some(ref mut state) = self.spectrogram {
+                    state.window = new_window;
+                    state.palette = new_palette;
+                    state.image_bytes = None;
+                    state.error = None;
+                    state.loading = true;
+                }
+                self.config.spectrogram_palette = new_palette.as_str().to_string();
+                self.config.spectrogram_window = new_window.as_str().to_string();
+                let _ = self.config.save();
+                self.spectrogram_rx = Some(
+                    crate::ui::spectrogram::start_spectrogram_generation(
+                        file_path, new_palette, new_window,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn tick_spectrogram(&mut self) {
+        if self.spectrogram.is_none() {
+            return;
+        }
+        if let Some(rx) = &self.spectrogram_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    match result {
+                        Ok(png_bytes) => {
+                            if let Some(ref mut state) = self.spectrogram {
+                                state.image_bytes = Some(png_bytes);
+                                state.loading = false;
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(ref mut state) = self.spectrogram {
+                                state.error = Some(e);
+                                state.loading = false;
+                            }
+                        }
+                    }
+                    self.spectrogram_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(ref mut state) = self.spectrogram {
+                        state.error = Some("spectrogram generation failed".into());
+                        state.loading = false;
+                    }
+                    self.spectrogram_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
     }
 

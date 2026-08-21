@@ -26,6 +26,7 @@ pub mod save_metadata;
 pub mod search;
 pub mod search_box;
 pub mod settings;
+pub mod spectrogram;
 pub mod theme;
 pub mod track_detail;
 
@@ -155,6 +156,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         && !app.cloud_upload_panel.is_visible()
     {
         crate::ui::recognize::draw_recognize_overlay(frame, app);
+    }
+
+    if app.spectrogram.is_some()
+        && app.track_detail.is_none()
+        && app.download_confirm.is_none()
+        && !app.save_metadata_active
+    {
+        crate::ui::spectrogram::draw_spectrogram_overlay(frame, app);
     }
 
     draw_u_match_dialog(frame, app);

@@ -622,6 +622,11 @@ pub struct Config {
 
     #[serde(default = "default_player_bar_show_cover")]
     pub player_bar_show_cover: bool,
+
+    #[serde(default = "default_spectrogram_palette")]
+    pub spectrogram_palette: String,
+    #[serde(default = "default_spectrogram_window")]
+    pub spectrogram_window: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1091,6 +1096,14 @@ fn default_player_bar_show_cover() -> bool {
     false
 }
 
+fn default_spectrogram_palette() -> String {
+    "sox".to_string()
+}
+
+fn default_spectrogram_window() -> String {
+    "hann".to_string()
+}
+
 fn default_download_path() -> String {    if let Some(base_dirs) = directories::BaseDirs::new() {
         base_dirs
             .home_dir()
@@ -1263,6 +1276,8 @@ keybind_add_local_dir: default_keybind_add_local_dir(),
             keybind_recognize_song: default_keybind_recognize_song(),
             prefer_local_copy: default_prefer_local_copy(),
             player_bar_show_cover: default_player_bar_show_cover(),
+            spectrogram_palette: default_spectrogram_palette(),
+            spectrogram_window: default_spectrogram_window(),
         }
     }
 }

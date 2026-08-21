@@ -6,6 +6,7 @@ pub mod playback_session;
 pub mod playlist;
 pub mod remote_fetch;
 pub mod session;
+pub mod spectrogram;
 pub mod theme_loader;
 
 /// 生成一套持久设备身份(首次运行/缺失时调用)
