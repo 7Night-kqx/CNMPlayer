@@ -644,15 +644,19 @@ pub fn generate_spectrogram_png(
 
     let num_bands = FFT_SIZE / 2;
 
-    let total_fft_frames = total_samples / FFT_SIZE;
-    let w = SPEC_W as usize;
+    let num_cols = SPEC_W as usize;
+    let samples_per_col = total_samples / num_cols;
+    let remainder = total_samples % num_cols;
 
-    let column_results: Vec<(usize, Vec<f32>)> = (0..w)
+    let column_results: Vec<(usize, Vec<f32>)> = (0..num_cols)
         .into_par_iter()
         .map(|col| {
-            let start = col * total_fft_frames / w;
-            let end = (col + 1) * total_fft_frames / w;
+            // Spek Bresenham: column sample range in sample space
+            let col_start = col * samples_per_col + col.min(remainder);
+            let col_len = samples_per_col + if col < remainder { 1 } else { 0 };
+            let col_end = (col_start + col_len).min(total_samples);
 
+            // FFT windows aligned to column start (matches Spek: frames reset to 0 per column)
             let mut plan: C2CPlan32 =
                 C2CPlan32::aligned(&[FFT_SIZE], Sign::Forward, Flag::ESTIMATE).unwrap();
             let mut buf = AlignedVec::<c32>::new(FFT_SIZE);
@@ -660,14 +664,10 @@ pub fn generate_spectrogram_png(
             let mut band_sums = vec![0.0f64; num_bands];
             let mut count = 0u32;
 
-            for frame_idx in start..end {
-                let offset = frame_idx * FFT_SIZE;
-                if offset + FFT_SIZE > total_samples {
-                    break;
-                }
-
+            let mut pos = col_start;
+            while pos + FFT_SIZE <= col_end {
                 for i in 0..FFT_SIZE {
-                    let w = window.apply(samples[offset + i], i, FFT_SIZE);
+                    let w = window.apply(samples[pos + i], i, FFT_SIZE);
                     buf[i] = c32::new(w, 0.0);
                 }
 
@@ -686,6 +686,7 @@ pub fn generate_spectrogram_png(
                     band_sums[i] += db as f64;
                 }
                 count += 1;
+                pos += FFT_SIZE;
             }
 
             let levels: Vec<f32> = if count > 0 {
