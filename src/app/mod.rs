@@ -2609,6 +2609,9 @@ pub struct PlaybackTrack {
     pub lrc_path: Option<PathBuf>,
     pub file_name: Option<String>,
     pub file_size: Option<u64>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
 }
 
 impl PlaybackTrack {
@@ -2636,6 +2639,9 @@ impl PlaybackTrack {
             lrc_path: None,
             file_name: track.file_name.clone(),
             file_size: track.file_size,
+            bitrate_kbps: None,
+            sample_rate: None,
+            bit_depth: None,
         })
     }
 
@@ -2668,6 +2674,9 @@ impl PlaybackTrack {
             lrc_path: None,
             file_name: None,
             file_size: None,
+            bitrate_kbps: None,
+            sample_rate: None,
+            bit_depth: None,
         })
     }
 }
@@ -11749,6 +11758,9 @@ async fn match_local_track_online_by_id(
                             lrc_path: track.lrc_path.clone(),
                             file_name: track.file_path.file_name().map(|n| n.to_string_lossy().to_string()),
                             file_size: std::fs::metadata(&track.file_path).ok().map(|m| m.len()),
+                            bitrate_kbps: None,
+                            sample_rate: None,
+                            bit_depth: None,
                         };
                         self.toggle_next_up(playback);
                     }
@@ -11775,6 +11787,9 @@ async fn match_local_track_online_by_id(
                             lrc_path: track.lrc_path.clone(),
                             file_name: track.file_path.file_name().map(|n| n.to_string_lossy().to_string()),
                             file_size: std::fs::metadata(&track.file_path).ok().map(|m| m.len()),
+                            bitrate_kbps: None,
+                            sample_rate: None,
+                            bit_depth: None,
                         };
                         self.add_track_to_queue(playback);
                     }
@@ -11958,6 +11973,9 @@ async fn match_local_track_online_by_id(
                 lrc_path: local.lrc_path.clone(),
                 file_name: local.file_path.file_name().map(|n| n.to_string_lossy().to_string()),
                 file_size: std::fs::metadata(&local.file_path).ok().map(|m| m.len()),
+                bitrate_kbps: None,
+                sample_rate: None,
+                bit_depth: None,
             }
         }).collect();
         self.queue_lock().next_up_song_id = None;
@@ -12778,6 +12796,9 @@ async fn match_local_track_online_by_id(
                 lrc_path: t.lrc_path.clone(),
                 file_name: t.file_name.clone(),
                 file_size: t.file_size,
+                bitrate_kbps: t.bitrate_kbps,
+                sample_rate: t.sample_rate,
+                bit_depth: t.bit_depth,
             })
         };
         let snapshot = FullscreenPlaybackSnapshot {
@@ -14092,6 +14113,9 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
                     lrc_path,
                     file_name,
                     file_size,
+                    bitrate_kbps: None,
+                    sample_rate: None,
+                    bit_depth: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -16149,6 +16173,9 @@ self.audio_player.stop();
                                 lrc_path: None,
                                 file_name: None,
                                 file_size: None,
+                                bitrate_kbps: None,
+                                sample_rate: None,
+                                bit_depth: None,
                             };
                             self.toggle_next_up(track);
                         }
@@ -16185,6 +16212,9 @@ self.audio_player.stop();
                                 lrc_path: None,
                                 file_name: None,
                                 file_size: None,
+                                bitrate_kbps: None,
+                                sample_rate: None,
+                                bit_depth: None,
                             };
                             self.open_track_detail(track).await;
                         }

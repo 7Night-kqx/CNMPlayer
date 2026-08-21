@@ -470,6 +470,21 @@ pub fn render_track_detail_modal(
         ]));
     }
 
+    if params.is_local {
+        let parts = [
+            view.track.bitrate_kbps.map(|v| format!("{} kbps", v)),
+            view.track.sample_rate.map(|v| format!("{} Hz", v)),
+            view.track.bit_depth.map(|v| format!("{} bit", v)),
+        ];
+        let info: Vec<&str> = parts.iter().filter_map(|s| s.as_deref()).collect();
+        if !info.is_empty() {
+            meta_lines.push(Line::from(vec![
+                Span::styled(format!("{}: ", lang_text(params.lang, "音频", "Audio")), label_style),
+                Span::styled(info.join(", "), value_style),
+            ]));
+        }
+    }
+
     if let Some((path, size)) = &params.local_copy_path {
         let size_text = format_file_size(*size);
         meta_lines.push(Line::from(vec![

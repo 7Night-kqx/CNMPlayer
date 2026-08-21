@@ -284,6 +284,16 @@ pub fn build_playback_track(track: &LocalTrack) -> PlaybackTrack {
     let file_size = std::fs::metadata(&track.file_path)
         .ok()
         .map(|m| m.len());
+    let (bitrate_kbps, sample_rate, bit_depth) = {
+        use lofty::file::AudioFile;
+        match lofty::read_from_path(&track.file_path) {
+            Ok(tagged) => {
+                let props = tagged.properties();
+                (props.overall_bitrate(), props.sample_rate(), props.bit_depth().map(|b| b as u32))
+            }
+            Err(_) => (None, None, None),
+        }
+    };
     PlaybackTrack {
         song_id: track.song_id.clone(),
         title: track.title.clone(),
@@ -298,6 +308,9 @@ pub fn build_playback_track(track: &LocalTrack) -> PlaybackTrack {
         lrc_path: track.lrc_path.clone(),
         file_name,
         file_size,
+        bitrate_kbps,
+        sample_rate,
+        bit_depth,
     }
 }
 
