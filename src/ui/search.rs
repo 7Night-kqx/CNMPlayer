@@ -144,7 +144,7 @@ fn render_search_row(
     };
 
     let next_up_label = if is_next_up { " ▶N " } else { "" };
-    let is_vip = item.fee.map_or(false, |f| f == 1 || f == 4);
+    let is_vip = item.fee.map_or(false, |f| f == 1 || f == 4) && !app.vip_audio_unlocked;
     let row_style = if focused {
         Style::default()
             .fg(app.theme.color_base())

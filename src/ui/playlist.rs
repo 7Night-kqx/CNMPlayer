@@ -530,7 +530,7 @@ fn render_song_row(
     album: &str,
     fee: Option<i64>,
 ) {
-    let is_vip = fee.map_or(false, |f| f == 1 || f == 4);
+    let is_vip = fee.map_or(false, |f| f == 1 || f == 4) && !app.vip_audio_unlocked;
     let zebra_bg = if app.config.transparent_background {
         None
     } else if idx % 2 == 0 {
