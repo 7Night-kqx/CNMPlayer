@@ -76,11 +76,12 @@ impl WindowFunction {
     }
 
     fn apply(self, sample: f32, i: usize, n: usize) -> f32 {
+        let nf = n as f32 - 1.0;
         let w = match self {
-            Self::Hann => 0.5 * (1.0 - (2.0 * PI * i as f32 / n as f32).cos()),
-            Self::Hamming => 0.54 - 0.46 * (2.0 * PI * i as f32 / n as f32).cos(),
+            Self::Hann => 0.5 * (1.0 - (2.0 * PI * i as f32 / nf).cos()),
+            Self::Hamming => 0.53836 - 0.46164 * (2.0 * PI * i as f32 / nf).cos(),
             Self::BlackmanHarris => {
-                let t = i as f32 / n as f32;
+                let t = i as f32 / nf;
                 0.35875 - 0.48829 * (2.0 * PI * t).cos() + 0.14128 * (4.0 * PI * t).cos()
                     - 0.01168 * (6.0 * PI * t).cos()
             }
@@ -644,69 +645,62 @@ pub fn generate_spectrogram_png(
     let num_bands = FFT_SIZE / 2;
 
     let total_fft_frames = total_samples / FFT_SIZE;
-    let frames_per_column = (total_fft_frames as f64 / SPEC_W as f64).max(1.0);
+    let w = SPEC_W as usize;
 
-    let columns: Vec<usize> = (0..SPEC_W as usize).collect();
-    let column_results: Vec<(usize, Vec<f32>)> = columns
-        .par_chunks(64)
-        .flat_map(|chunk| {
+    let column_results: Vec<(usize, Vec<f32>)> = (0..w)
+        .into_par_iter()
+        .map(|col| {
+            let start = col * total_fft_frames / w;
+            let end = (col + 1) * total_fft_frames / w;
+
             let mut plan: C2CPlan32 =
                 C2CPlan32::aligned(&[FFT_SIZE], Sign::Forward, Flag::ESTIMATE).unwrap();
             let mut buf = AlignedVec::<c32>::new(FFT_SIZE);
             let mut out = AlignedVec::<c32>::new(FFT_SIZE);
+            let mut band_sums = vec![0.0f64; num_bands];
+            let mut count = 0u32;
 
-            chunk.iter().map(|&col| {
-                let center_frame = (col as f64 * frames_per_column) as usize;
-                let half_window = (frames_per_column / 2.0).max(4.0) as usize;
-                let start_frame = center_frame.saturating_sub(half_window);
-                let end_frame = (center_frame + half_window).min(total_fft_frames);
-
-                let mut band_sums = vec![0.0f64; num_bands];
-                let mut count = 0u32;
-
-                for frame_idx in start_frame..end_frame {
-                    let offset = frame_idx * FFT_SIZE;
-                    if offset + FFT_SIZE > total_samples {
-                        break;
-                    }
-
-                    for i in 0..FFT_SIZE {
-                        let w = window.apply(samples[offset + i], i, FFT_SIZE);
-                        buf[i] = c32::new(w, 0.0);
-                    }
-
-                    plan.c2c(&mut buf, &mut out).unwrap();
-
-                    let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
-                    for i in 0..num_bands {
-                        let re = out[i].re;
-                        let im = out[i].im;
-                        let power = (re * re + im * im) / n2;
-                        let db = if power > 1e-20 {
-                            10.0 * power.log10()
-                        } else {
-                            -200.0
-                        };
-                        band_sums[i] += db as f64;
-                    }
-                    count += 1;
+            for frame_idx in start..end {
+                let offset = frame_idx * FFT_SIZE;
+                if offset + FFT_SIZE > total_samples {
+                    break;
                 }
 
-                let levels: Vec<f32> = if count > 0 {
-                    (0..num_bands)
-                        .map(|i| {
-                            let avg_db = (band_sums[i] / count as f64) as f32;
-                            let clamped = avg_db.clamp(LRANGE, URANGE);
-                            (clamped - LRANGE) / (URANGE - LRANGE)
-                        })
-                        .collect()
-                } else {
-                    vec![0.0; num_bands]
-                };
+                for i in 0..FFT_SIZE {
+                    let w = window.apply(samples[offset + i], i, FFT_SIZE);
+                    buf[i] = c32::new(w, 0.0);
+                }
 
-                (col, levels)
-            })
-            .collect::<Vec<_>>()
+                plan.c2c(&mut buf, &mut out).unwrap();
+
+                let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
+                for i in 0..num_bands {
+                    let re = out[i].re;
+                    let im = out[i].im;
+                    let power = (re * re + im * im) / n2;
+                    let db = if power > 1e-20 {
+                        10.0 * power.log10()
+                    } else {
+                        -200.0
+                    };
+                    band_sums[i] += db as f64;
+                }
+                count += 1;
+            }
+
+            let levels: Vec<f32> = if count > 0 {
+                (0..num_bands)
+                    .map(|i| {
+                        let avg_db = (band_sums[i] / count as f64) as f32;
+                        let clamped = avg_db.clamp(LRANGE, URANGE);
+                        (clamped - LRANGE) / (URANGE - LRANGE)
+                    })
+                    .collect()
+            } else {
+                vec![0.0; num_bands]
+            };
+
+            (col, levels)
         })
         .collect();
 
