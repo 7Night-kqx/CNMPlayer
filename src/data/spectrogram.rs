@@ -5,6 +5,7 @@ use fftw::plan::*;
 use fftw::types::*;
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
+use std::cell::UnsafeCell;
 use std::f32::consts::PI;
 use std::io::Read;
 use std::path::Path;
@@ -20,13 +21,23 @@ const RULER_W: u32 = 10;
 const SMALL_FONT_SIZE: f32 = 16.0;
 const NORMAL_FONT_SIZE: f32 = 18.0;
 const LARGE_FONT_SIZE: f32 = 20.0;
-const TICK_LEN: f32 = 4.0;
+const TICK_LEN: f32 = 6.0;
 const MIN_LABEL_SPACING: f32 = 3.0;
 
 const FFT_BITS: u32 = 11;
 const FFT_SIZE: usize = 1 << FFT_BITS;
 const URANGE: f32 = 0.0;
 const LRANGE: f32 = -120.0;
+
+struct SharedFftPlan(UnsafeCell<R2CPlan32>);
+
+unsafe impl Sync for SharedFftPlan {}
+
+impl SharedFftPlan {
+    fn r2c(&self, buf: &mut AlignedVec<f32>, out: &mut AlignedVec<c32>) {
+        unsafe { (*self.0.get()).r2c(buf, out).unwrap() };
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -298,7 +309,23 @@ fn text_width(pair: &FontPair, text: &str, scale: PxScale) -> f32 {
     width
 }
 
-fn draw_text(
+fn draw_text_outlined(
+    img: &mut RgbImage,
+    pair: &FontPair,
+    text: &str,
+    x: f32,
+    y: f32,
+    scale: PxScale,
+    color: Rgb<u8>,
+) {
+    let outline = Rgb([0, 0, 0]);
+    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        draw_text_inner(img, pair, text, x + dx as f32, y + dy as f32, scale, outline);
+    }
+    draw_text_inner(img, pair, text, x, y, scale, color);
+}
+
+fn draw_text_inner(
     img: &mut RgbImage,
     pair: &FontPair,
     text: &str,
@@ -549,7 +576,7 @@ fn get_audio_info(path: &Path) -> AudioInfo {
     }
 }
 
-fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
+fn decode_pcm_channel(path: &Path) -> Result<Vec<f32>> {
     let mut child = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -559,10 +586,8 @@ fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
             &path.to_string_lossy(),
             "-f",
             "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            &sample_rate.to_string(),
+            "-af",
+            "pan=mono|c0=c0",
             "-acodec",
             "pcm_f32le",
             "pipe:1",
@@ -572,20 +597,11 @@ fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
         .spawn()
         .context("failed to spawn ffmpeg for PCM decode")?;
 
-    let mut samples = Vec::new();
-    let mut buf = [0u8; 65536];
+    let mut raw = Vec::new();
     let mut stdout = child.stdout.take().unwrap();
-    loop {
-        let n = stdout.read(&mut buf).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        let float_count = n / 4;
-        for i in 0..float_count {
-            let bytes = [buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]];
-            samples.push(f32::from_le_bytes(bytes));
-        }
-    }
+    stdout
+        .read_to_end(&mut raw)
+        .context("failed to read ffmpeg stdout")?;
     drop(stdout);
 
     let stderr = child.stderr.take().unwrap();
@@ -604,6 +620,18 @@ fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
         }
     }
 
+    let chunks = raw.chunks_exact(4);
+    let remainder = chunks.remainder().len();
+    let samples: Vec<f32> = chunks
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if remainder > 0 {
+        eprintln!(
+            "[spectrogram] warning: {} trailing bytes dropped ({} samples parsed)",
+            remainder,
+            samples.len()
+        );
+    }
     Ok(samples)
 }
 
@@ -632,7 +660,7 @@ pub fn generate_spectrogram_png(
     let audio_info = get_audio_info(path);
     let sample_rate = audio_info.sample_rate;
 
-    let samples = decode_pcm_mono(path, sample_rate)?;
+    let samples = decode_pcm_channel(path)?;
     if samples.is_empty() {
         anyhow::bail!("no audio samples decoded");
     }
@@ -644,14 +672,16 @@ pub fn generate_spectrogram_png(
     let num_bands = FFT_SIZE / 2 + 1;
     let num_cols = SPEC_W as usize;
 
+    let plan = SharedFftPlan(UnsafeCell::new(
+        R2CPlan32::aligned(&[FFT_SIZE], Flag::MEASURE).unwrap(),
+    ));
+
     let column_results: Vec<(usize, Vec<f32>)> = (0..num_cols)
         .into_par_iter()
         .map(|col| {
             let col_start = col * total_samples / num_cols;
             let col_end = (col + 1) * total_samples / num_cols;
 
-            let mut plan: R2CPlan32 =
-                R2CPlan32::aligned(&[FFT_SIZE], Flag::ESTIMATE).unwrap();
             let mut buf = AlignedVec::<f32>::new(FFT_SIZE);
             let mut out = AlignedVec::<c32>::new(FFT_SIZE / 2 + 1);
             let mut band_sums = vec![0.0f64; num_bands];
@@ -663,7 +693,7 @@ pub fn generate_spectrogram_png(
                     buf[i] = window.apply(samples[pos + i], i, FFT_SIZE);
                 }
 
-                plan.r2c(&mut buf, &mut out).unwrap();
+                plan.r2c(&mut buf, &mut out);
 
                 let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
                 for i in 0..num_bands {
@@ -743,7 +773,7 @@ pub fn generate_spectrogram_png(
 
     let title_y =
         spec_y as f32 - GAP as f32 - NORMAL_FONT_SIZE - GAP as f32 - LARGE_FONT_SIZE;
-    draw_text(
+    draw_text_outlined(
         &mut canvas,
         &fonts.large,
         &file_name,
@@ -756,7 +786,7 @@ pub fn generate_spectrogram_png(
     let window_fmt = format!(", W:{}, F:{}", FFT_SIZE, window.label());
     let desc_line = format!("{}{}", audio_info.desc, window_fmt);
     let desc_y = spec_y as f32 - GAP as f32 - NORMAL_FONT_SIZE;
-    draw_text(
+    draw_text_outlined(
         &mut canvas,
         &fonts.normal,
         &desc_line,
@@ -771,7 +801,7 @@ pub fn generate_spectrogram_png(
     let app_w = text_width(&fonts.large, app_name, large_scale);
     let ver_w = text_width(&fonts.small, app_version, small_scale);
     let app_x = (total_w as f32) - RPAD as f32 - app_w - ver_w - 2.0;
-    draw_text(
+    draw_text_outlined(
         &mut canvas,
         &fonts.large,
         app_name,
@@ -780,7 +810,7 @@ pub fn generate_spectrogram_png(
         large_scale,
         label_color,
     );
-    draw_text(
+    draw_text_outlined(
         &mut canvas,
         &fonts.small,
         app_version,
@@ -790,7 +820,7 @@ pub fn generate_spectrogram_png(
         label_color,
     );
 
-    let freq_factors = [1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
+    let freq_factors = [1000.0, 2000.0, 5000.0, 10000.0, 15000.0, 16000.0, 20000.0];
     let sample_label_w = text_width(&fonts.small, "20 kHz", small_scale);
     let freq_ticks = compute_ruler_ticks(
         0.0,
@@ -812,7 +842,7 @@ pub fn generate_spectrogram_png(
         if let Some(ref label) = tick.label {
             let tw = text_width(&fonts.small, label, small_scale);
             let lx = spec_x as f32 - GAP as f32 - tw;
-            draw_text(
+            draw_text_outlined(
                 &mut canvas,
                 &fonts.small,
                 label,
@@ -828,6 +858,31 @@ pub fn generate_spectrogram_png(
             tick_start,
             spec_x.saturating_sub(1),
             py,
+            tick_color,
+        );
+    }
+
+    let hz_16k_label = "16 kHz";
+    let hz_16k_pos = (16000.0f32 / nyquist as f32 * spec_h as f32) as u32;
+    let hz_16k_y = spec_y + spec_h - hz_16k_pos;
+    {
+        let tw = text_width(&fonts.small, hz_16k_label, small_scale);
+        let lx = spec_x as f32 - GAP as f32 - tw;
+        draw_text_outlined(
+            &mut canvas,
+            &fonts.small,
+            hz_16k_label,
+            lx,
+            hz_16k_y as f32 - SMALL_FONT_SIZE / 2.0,
+            small_scale,
+            label_color,
+        );
+        let tick_start = spec_x.saturating_sub(TICK_LEN as u32);
+        draw_hline(
+            &mut canvas,
+            tick_start,
+            spec_x.saturating_sub(1),
+            hz_16k_y,
             tick_color,
         );
     }
@@ -851,7 +906,7 @@ pub fn generate_spectrogram_png(
     for tick in &db_ticks {
         let py = spec_y + spec_h - tick.pos as u32;
         if let Some(ref label) = tick.label {
-            draw_text(
+            draw_text_outlined(
                 &mut canvas,
                 &fonts.small,
                 label,
@@ -895,7 +950,7 @@ pub fn generate_spectrogram_png(
                 let tw = text_width(&fonts.small, label, small_scale);
                 let lx = px as f32 - tw / 2.0;
                 let ly = spec_y as f32 + spec_h as f32 + GAP as f32;
-                draw_text(
+                draw_text_outlined(
                     &mut canvas,
                     &fonts.small,
                     label,
