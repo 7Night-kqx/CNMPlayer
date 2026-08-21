@@ -640,38 +640,30 @@ pub fn generate_spectrogram_png(
     let total_samples = samples.len();
     let duration_secs = total_samples as f64 / sample_rate as f64;
     let nyquist = sample_rate / 2;
-    let spec_h = (FFT_SIZE / 2) as u32;
-
-    let num_bands = FFT_SIZE / 2;
-
+    let spec_h = (FFT_SIZE / 2 + 1) as u32;
+    let num_bands = FFT_SIZE / 2 + 1;
     let num_cols = SPEC_W as usize;
-    let samples_per_col = total_samples / num_cols;
-    let remainder = total_samples % num_cols;
 
     let column_results: Vec<(usize, Vec<f32>)> = (0..num_cols)
         .into_par_iter()
         .map(|col| {
-            // Spek Bresenham: column sample range in sample space
-            let col_start = col * samples_per_col + col.min(remainder);
-            let col_len = samples_per_col + if col < remainder { 1 } else { 0 };
-            let col_end = (col_start + col_len).min(total_samples);
+            let col_start = col * total_samples / num_cols;
+            let col_end = (col + 1) * total_samples / num_cols;
 
-            // FFT windows aligned to column start (matches Spek: frames reset to 0 per column)
-            let mut plan: C2CPlan32 =
-                C2CPlan32::aligned(&[FFT_SIZE], Sign::Forward, Flag::ESTIMATE).unwrap();
-            let mut buf = AlignedVec::<c32>::new(FFT_SIZE);
-            let mut out = AlignedVec::<c32>::new(FFT_SIZE);
+            let mut plan: R2CPlan32 =
+                R2CPlan32::aligned(&[FFT_SIZE], Flag::ESTIMATE).unwrap();
+            let mut buf = AlignedVec::<f32>::new(FFT_SIZE);
+            let mut out = AlignedVec::<c32>::new(FFT_SIZE / 2 + 1);
             let mut band_sums = vec![0.0f64; num_bands];
             let mut count = 0u32;
 
             let mut pos = col_start;
             while pos + FFT_SIZE <= col_end {
                 for i in 0..FFT_SIZE {
-                    let w = window.apply(samples[pos + i], i, FFT_SIZE);
-                    buf[i] = c32::new(w, 0.0);
+                    buf[i] = window.apply(samples[pos + i], i, FFT_SIZE);
                 }
 
-                plan.c2c(&mut buf, &mut out).unwrap();
+                plan.r2c(&mut buf, &mut out).unwrap();
 
                 let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
                 for i in 0..num_bands {
