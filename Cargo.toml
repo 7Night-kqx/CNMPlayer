@@ -35,7 +35,7 @@ ecb = { version = "0.1", features = ["alloc"] }
 ureq = { version = "3", features = ["json"] }
 chromaprint = "0.2"
 ab_glyph = "0.2"
-rustfft = "6"
+fftw = { version = "0.8", features = ["source"] }
 num-complex = "0.4"
 
 walkdir = "2"

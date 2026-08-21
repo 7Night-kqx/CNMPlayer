@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use fftw::array::AlignedVec;
+use fftw::plan::*;
+use fftw::types::*;
 use image::{Rgb, RgbImage};
-use num_complex::Complex;
-use rustfft::FftPlanner;
+use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::io::Read;
 use std::path::Path;
@@ -639,63 +641,81 @@ pub fn generate_spectrogram_png(
     let nyquist = sample_rate / 2;
     let spec_h = (FFT_SIZE / 2) as u32;
 
-    let mut fft_planner = FftPlanner::<f32>::new();
-    let fft = fft_planner.plan_fft_forward(FFT_SIZE);
-
     let num_bands = FFT_SIZE / 2;
-    let mut spec_data: Vec<Vec<f32>> = vec![vec![LRANGE; SPEC_W as usize]; spec_h as usize];
 
     let total_fft_frames = total_samples / FFT_SIZE;
     let frames_per_column = (total_fft_frames as f64 / SPEC_W as f64).max(1.0);
 
-    let mut buffer = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
-    let mut band_sums = vec![0.0f64; num_bands];
+    let columns: Vec<usize> = (0..SPEC_W as usize).collect();
+    let column_results: Vec<(usize, Vec<f32>)> = columns
+        .par_chunks(64)
+        .flat_map(|chunk| {
+            let mut plan: C2CPlan32 =
+                C2CPlan32::aligned(&[FFT_SIZE], Sign::Forward, Flag::ESTIMATE).unwrap();
+            let mut buf = AlignedVec::<c32>::new(FFT_SIZE);
+            let mut out = AlignedVec::<c32>::new(FFT_SIZE);
 
-    for col in 0..SPEC_W as usize {
-        let center_frame = (col as f64 * frames_per_column) as usize;
-        let half_window = (frames_per_column / 2.0) as usize;
-        let start_frame = center_frame.saturating_sub(half_window);
-        let end_frame = (center_frame + half_window).min(total_fft_frames);
+            chunk.iter().map(|&col| {
+                let center_frame = (col as f64 * frames_per_column) as usize;
+                let half_window = (frames_per_column / 2.0).max(4.0) as usize;
+                let start_frame = center_frame.saturating_sub(half_window);
+                let end_frame = (center_frame + half_window).min(total_fft_frames);
 
-        band_sums.iter_mut().for_each(|x| *x = 0.0);
-        let mut count = 0u32;
+                let mut band_sums = vec![0.0f64; num_bands];
+                let mut count = 0u32;
 
-        for frame_idx in start_frame..end_frame {
-            let offset = frame_idx * FFT_SIZE;
-            if offset + FFT_SIZE > total_samples {
-                break;
-            }
+                for frame_idx in start_frame..end_frame {
+                    let offset = frame_idx * FFT_SIZE;
+                    if offset + FFT_SIZE > total_samples {
+                        break;
+                    }
 
-            for i in 0..FFT_SIZE {
-                buffer[i] = Complex::new(window.apply(samples[offset + i], i, FFT_SIZE), 0.0);
-            }
+                    for i in 0..FFT_SIZE {
+                        let w = window.apply(samples[offset + i], i, FFT_SIZE);
+                        buf[i] = c32::new(w, 0.0);
+                    }
 
-            fft.process(&mut buffer);
+                    plan.c2c(&mut buf, &mut out).unwrap();
 
-            let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
-            for i in 0..num_bands {
-                let re = buffer[i].re;
-                let im = buffer[i].im;
-                let power = (re * re + im * im) / n2;
-                let db = if power > 1e-20 {
-                    10.0 * power.log10()
-                } else {
-                    -200.0
-                };
-                band_sums[i] += db as f64;
-            }
-            count += 1;
-        }
-
-        if count > 0 {
-            for i in 0..num_bands {
-                let avg_db = (band_sums[i] / count as f64) as f32;
-                let clamped = avg_db.clamp(LRANGE, URANGE);
-                let level = (clamped - LRANGE) / (URANGE - LRANGE);
-                let py = spec_h as usize - 1 - i;
-                if py < spec_h as usize {
-                    spec_data[py][col] = level;
+                    let n2 = (FFT_SIZE as f32) * (FFT_SIZE as f32);
+                    for i in 0..num_bands {
+                        let re = out[i].re;
+                        let im = out[i].im;
+                        let power = (re * re + im * im) / n2;
+                        let db = if power > 1e-20 {
+                            10.0 * power.log10()
+                        } else {
+                            -200.0
+                        };
+                        band_sums[i] += db as f64;
+                    }
+                    count += 1;
                 }
+
+                let levels: Vec<f32> = if count > 0 {
+                    (0..num_bands)
+                        .map(|i| {
+                            let avg_db = (band_sums[i] / count as f64) as f32;
+                            let clamped = avg_db.clamp(LRANGE, URANGE);
+                            (clamped - LRANGE) / (URANGE - LRANGE)
+                        })
+                        .collect()
+                } else {
+                    vec![0.0; num_bands]
+                };
+
+                (col, levels)
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut spec_data: Vec<Vec<f32>> = vec![vec![LRANGE; SPEC_W as usize]; spec_h as usize];
+    for (col, levels) in column_results {
+        for i in 0..num_bands {
+            let py = spec_h as usize - 1 - i;
+            if py < spec_h as usize {
+                spec_data[py][col] = levels[i];
             }
         }
     }
