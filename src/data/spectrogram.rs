@@ -452,7 +452,7 @@ fn compute_ruler_ticks(
         });
     }
 
-    if ticks.is_empty() || (ticks.first().unwrap().pos - 0.0).abs() > 0.5 {
+    if ticks.is_empty() || (ticks.first().unwrap().pos - 0.0).abs() > 10.0 {
         ticks.insert(
             0,
             RulerTick {
@@ -463,7 +463,7 @@ fn compute_ruler_ticks(
     }
 
     let last_pos = total_px;
-    if (ticks.last().unwrap().pos - last_pos).abs() > 0.5 {
+    if (ticks.last().unwrap().pos - last_pos).abs() > 10.0 {
         ticks.push(RulerTick {
             pos: last_pos,
             label: Some(label_fmt(max_val)),
@@ -796,8 +796,8 @@ pub fn generate_spectrogram_png(
         label_color,
     );
 
-    let app_name = "CNMPlayer";
-    let app_version = env!("CARGO_PKG_VERSION");
+    let app_name = "Spec";
+    let app_version = "0.8.5";
     let app_w = text_width(&fonts.large, app_name, large_scale);
     let ver_w = text_width(&fonts.small, app_version, small_scale);
     let app_x = (total_w as f32) - RPAD as f32 - app_w - ver_w - 2.0;
@@ -820,7 +820,7 @@ pub fn generate_spectrogram_png(
         label_color,
     );
 
-    let freq_factors = [1000.0, 2000.0, 5000.0, 10000.0, 15000.0, 16000.0, 20000.0];
+    let freq_factors = [2000.0];
     let sample_label_w = text_width(&fonts.small, "20 kHz", small_scale);
     let freq_ticks = compute_ruler_ticks(
         0.0,
@@ -858,31 +858,6 @@ pub fn generate_spectrogram_png(
             tick_start,
             spec_x.saturating_sub(1),
             py,
-            tick_color,
-        );
-    }
-
-    let hz_16k_label = "16 kHz";
-    let hz_16k_pos = (16000.0f32 / nyquist as f32 * spec_h as f32) as u32;
-    let hz_16k_y = spec_y + spec_h - hz_16k_pos;
-    {
-        let tw = text_width(&fonts.small, hz_16k_label, small_scale);
-        let lx = spec_x as f32 - GAP as f32 - tw;
-        draw_text_outlined(
-            &mut canvas,
-            &fonts.small,
-            hz_16k_label,
-            lx,
-            hz_16k_y as f32 - SMALL_FONT_SIZE / 2.0,
-            small_scale,
-            label_color,
-        );
-        let tick_start = spec_x.saturating_sub(TICK_LEN as u32);
-        draw_hline(
-            &mut canvas,
-            tick_start,
-            spec_x.saturating_sub(1),
-            hz_16k_y,
             tick_color,
         );
     }
