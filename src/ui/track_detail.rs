@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::data::config::Language;
 use image::GenericImageView;
+use lofty::file::AudioFile;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -50,11 +51,12 @@ pub fn draw_track_detail_overlay(frame: &mut Frame, app: &mut App) {
     let mut in_cloud = false;
     let mut is_local = false;
     let mut local_copy_path = None;
+    let mut local_audio = None;
     if let Some(d) = app.track_detail.as_ref() {
         in_cloud = app.cloud_song_ids.contains(&d.view.track.song_id);
         is_local = d.view.track.is_local;
         if !is_local {
-            local_copy_path = app
+            if let Some(path) = app
                 .local_copy_paths(
                     &d.view.track.title,
                     &d.view.track.artist,
@@ -63,10 +65,18 @@ pub fn draw_track_detail_overlay(frame: &mut Frame, app: &mut App) {
                 )
                 .first()
                 .cloned()
-                .map(|p| {
-                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    (p.to_string_lossy().to_string(), size)
-                });
+            {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                local_copy_path = Some((path.to_string_lossy().to_string(), size));
+                if let Ok(tagged) = lofty::read_from_path(&path) {
+                    let props = tagged.properties();
+                    local_audio = Some((
+                        props.overall_bitrate(),
+                        props.sample_rate(),
+                        props.bit_depth().map(|b| b as u32),
+                    ));
+                }
+            }
         }
         let cover_img_ratio = crate::app::peek_shared_future(&d.cover.image)
             .map(|img| {
@@ -88,6 +98,7 @@ pub fn draw_track_detail_overlay(frame: &mut Frame, app: &mut App) {
                     in_cloud,
                     is_local,
                     local_copy_path,
+                    local_audio,
                 },
                 &mut |_, _| {},
             );

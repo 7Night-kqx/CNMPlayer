@@ -336,6 +336,11 @@ fn draw_dlnet_settings(frame: &mut Frame, app: &App, inner: Rect) {
             l(app, "多歌手分隔符", "Artist Separator"),
             app.config.download_artist_separator
         ),
+        format!(
+            "{}: {}",
+            l(app, "下载音质", "Download Quality"),
+            audio_quality_label(app, app.config.download_quality)
+        ),
     ];
 
     let lines: Vec<Line> = items
@@ -939,7 +944,7 @@ fn base_bg_style(app: &App) -> Style {
         .bg(app.theme.color_surface())
 }
 
-fn audio_quality_label(app: &App, quality: AudioQuality) -> &'static str {
+pub(crate) fn audio_quality_label(app: &App, quality: AudioQuality) -> &'static str {
     match app.config.language {
         Language::Zh => match quality {
             AudioQuality::Standard => "标准",

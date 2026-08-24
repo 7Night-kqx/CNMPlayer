@@ -557,6 +557,19 @@ let format_type = entry
         Ok(response)
     }
 
+    pub async fn listen_data_realtime_report(&mut self, period: &str) -> Result<ApiResponse> {
+        let mut query = self.query_with_cookie();
+        query = query.param("type", period);
+        let response = self.client.listen_data_realtime_report(&query).await?;
+        Ok(response)
+    }
+
+    pub async fn listen_data_year_report(&mut self) -> Result<ApiResponse> {
+        let query = self.query_with_cookie();
+        let response = self.client.listen_data_year_report(&query).await?;
+        Ok(response)
+    }
+
     /// 播放开始上报(桌面客户端 NCBL/PLV 通道) —— cookie 注入 os=pc
     pub async fn scrobble_v1_plv(
         &mut self,

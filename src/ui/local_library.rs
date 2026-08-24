@@ -329,7 +329,7 @@ fn draw_local_library_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
 
         let track = &app.local_library.library.tracks[actual_idx];
         let focused = vis_idx == app.local_library.focused_idx;
-        let is_now_playing = app.is_now_playing_song(Some(&track.song_id));
+        let is_now_playing = app.is_now_playing_local_track(&track.song_id, &track.file_path.to_string_lossy());
         let is_next_up = app.is_next_up_song(Some(&track.song_id));
         let zebra_bg = if app.config.transparent_background {
             None
@@ -385,9 +385,11 @@ fn draw_local_library_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
         let heart = if liked { "\u{f004}" } else { "\u{f08a}" };
         let cloud = if in_cloud { "\u{f0163}" } else { "" };
         let local = "\u{f058}";
+        let quality_label = compute_quality_label(track);
+        let quality_w = display_width(quality_label) + 1;
         let local_w = display_width(local);
         let cloud_w = display_width(cloud);
-        let icon_slots = local_w + 1 + cloud_w + 1 + display_width(heart) + 1;
+        let icon_slots = quality_w + local_w + 1 + cloud_w + 1 + display_width(heart) + 1;
         let reserved = display_width(&index_label)
             + 1
             + icon_slots
@@ -433,6 +435,16 @@ fn draw_local_library_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             style.fg(app.theme.color_subtext())
         };
+        let quality_style = if focused {
+            style
+        } else {
+            match quality_label {
+                "HR" => style.fg(app.theme.color_accent3()),
+                "SQ" => style.fg(app.theme.color_accent()),
+                "HQ" => style.fg(app.theme.color_accent2()),
+                _   => style.fg(app.theme.color_subtext()),
+            }
+        };
 
         let mut spans = vec![
             Span::styled(index_label, index_style),
@@ -446,6 +458,8 @@ fn draw_local_library_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
             spans.push(Span::styled(cloud, cloud_style));
         }
         spans.push(Span::styled(" ", style));
+        spans.push(Span::styled(quality_label, quality_style));
+        spans.push(Span::styled(" ", style));
         spans.push(Span::styled(local, local_style));
         spans.push(Span::styled(" ", style));
         spans.push(Span::styled(heart, heart_style));
@@ -453,6 +467,15 @@ fn draw_local_library_tracks(frame: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(duration, duration_style));
 
         frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    }
+}
+
+fn compute_quality_label(track: &crate::local_library::LocalTrack) -> &'static str {
+    match track.bitrate_kbps {
+        Some(br) if br >= 900 => "HR",
+        Some(br) if br >= 600 => "SQ",
+        Some(br) if br >= 256 => "HQ",
+        _ => "LQ",
     }
 }
 

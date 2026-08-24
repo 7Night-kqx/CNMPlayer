@@ -69,7 +69,7 @@ const HOME_SIDEBAR_PLAYLIST_LIMIT: usize = 100;
 const SETTINGS_ROOT_ITEMS: usize = 8;
 const SETTINGS_GENERAL_ITEMS: usize = 5;
 const SETTINGS_HOME_ITEMS: usize = 4;
-const SETTINGS_DLNET_ITEMS: usize = 5;
+const SETTINGS_DLNET_ITEMS: usize = 6;
 const SETTINGS_PLAYBACK_ITEMS: usize = 16;
 const SETTINGS_ADVANCED_ITEMS: usize = 4;
 pub(crate) const SETTINGS_KEYBIND_ITEMS: usize = 40;
@@ -1009,12 +1009,6 @@ pub struct HomeSidebarHit {
     pub index: usize,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ListenStats {
-    #[serde(default)]
-    records: std::collections::HashMap<String, i64>,
-}
-
 pub struct HomeSidebarState {
     pub expanded: bool,
     pub loading: bool,
@@ -1048,6 +1042,8 @@ pub struct HomeSidebarState {
     pub local_scroll_offset: usize,
     pub anim_progress: f32,
     pub status_line: String,
+    pub api_listen_duration_min: i64,
+    pub api_today_song_count: usize,
     pub pin_confirm: Option<crate::data::config::HomePinnedTile>,
     pub pin_name_buf: Option<String>,
     pub local_delete_confirm: Option<String>,
@@ -1089,6 +1085,8 @@ impl Default for HomeSidebarState {
             local_scroll_offset: 0,
             anim_progress: 0.0,
             status_line: String::new(),
+            api_listen_duration_min: 0,
+            api_today_song_count: 0,
             pin_confirm: None,
             pin_name_buf: None,
             local_delete_confirm: None,
@@ -1838,8 +1836,9 @@ impl LocalLibraryState {
                 ListSortMode::Added => ta.added.cmp(&tb.added),
                 ListSortMode::Modified => ta.mtime.cmp(&tb.mtime),
                 ListSortMode::Liked => flags[a].0.cmp(&flags[b].0),
-                ListSortMode::Cloud => flags[a].1.cmp(&flags[b].1),
-                ListSortMode::Downloaded => Ordering::Equal,
+            ListSortMode::Cloud => flags[a].1.cmp(&flags[b].1),
+            ListSortMode::Bitrate => ta.bitrate_kbps.cmp(&tb.bitrate_kbps),
+            ListSortMode::Downloaded => Ordering::Equal,
                 ListSortMode::Default => Ordering::Equal,
             };
             ordering(ord)
@@ -2248,7 +2247,7 @@ fn sort_tracks(
             let old = std::mem::take(tracks);
             *tracks = indices.into_iter().map(|i| old[i].clone()).collect();
         }
-        ListSortMode::Default | ListSortMode::Added | ListSortMode::Modified => {}
+        ListSortMode::Default | ListSortMode::Added | ListSortMode::Modified | ListSortMode::Bitrate => {}
     }
 }
 
@@ -3126,14 +3125,16 @@ pub(crate) struct DownloadConfirmState {
     /// File size in bytes from the stream URL API (0 if unknown).
     pub file_size: u64,
     pub quality: String,
+    /// Currently selected audio quality level (drives Left/Right cycling).
+    pub selected_quality: crate::data::config::AudioQuality,
     /// Pre-fetched stream URL to avoid re-resolving on confirm.
     pub url: String,
     /// Audio encoding format (e.g. "flac", "mp3"), authoritative extension source.
     pub format_type: String,
     /// Song duration in milliseconds (needed for cloud upload bitrate calc).
     pub duration_ms: i64,
-    /// Which config row is focused in the confirm dialog (0 = write metadata,
-    /// 1 = download action). Used for up/down navigation.
+    /// Which config row is focused in the confirm dialog (0 = quality,
+    /// 1 = write metadata, 2 = download action). Used for up/down navigation.
     pub focused_config: usize,
     /// Snapshot of the download action at dialog open time.
     pub download_action: crate::data::config::DownloadAction,
@@ -3276,26 +3277,25 @@ async fn loop_cloud_disk_fetch(mut api: ApiState, tx: Sender<CloudDiskFetchResul
 /// don't hammer the search API.
 async fn loop_local_track_match(
     mut api: ApiState,
-    jobs: Vec<(String, String, String, i64, String, Option<String>)>,
+    jobs: Vec<(String, String, String, i64, String, String)>,
     tx: Sender<LocalMatchResult>,
     interval_ms: u64,
 ) {
-    for (key, title, artist, duration_ms, album, online_song_id) in jobs {
+    for (key, title, artist, duration_ms, album, existing_song_id) in jobs {
+        if !existing_song_id.starts_with("local_") {
+            continue;
+        }
         let mut outcome = None;
         let mut backoff = LOCAL_MATCH_RETRY_BASE_MS;
         for attempt in 0..=LOCAL_MATCH_MAX_RETRIES {
-            let matched = if let Some(id) = &online_song_id {
-                App::match_local_track_online_by_id(&mut api, id).await
-            } else {
-                App::match_local_track_online_free_checked(
+            let matched = App::match_local_track_online_free_checked(
                     &mut api,
                     &title,
                     &artist,
                     &album,
                     duration_ms,
                 )
-                .await
-            };
+                .await;
             match matched {
                 LocalMatchOutcome::Matched(matched) => {
                     outcome = Some(LocalMatchResult {
@@ -4109,8 +4109,6 @@ pub liked_song_ids: HashSet<String>,
     main_cava_bars: Vec<f32>,
     main_cava_last_tick: Instant,
     cover_cache_dir: PathBuf,
-    listen_stats_path: PathBuf,
-    listen_stats: ListenStats,
     rich_lyrics_overrides: HashMap<PathBuf, Arc<Vec<LyricLine>>>,
     rich_lyrics_overrides_dir: Option<PathBuf>,
     rich_lyrics_overrides_cache: HashMap<PathBuf, (SystemTime, PathBuf, Arc<Vec<LyricLine>>)>,
@@ -4183,80 +4181,144 @@ impl App {
         self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn load_listen_stats(&mut self) {
-        let path = &self.listen_stats_path;
-        if !path.exists() {
-            return;
-        }
-        if let Ok(data) = fs::read_to_string(path) {
-            if let Ok(stats) = serde_json::from_str::<ListenStats>(&data) {
-                self.listen_stats = stats;
+    async fn fetch_sidebar_listen_stats(&mut self) {
+        let mode = self.config.sidebar_listen_mode;
+        let (duration_min, song_count) = match mode {
+            crate::data::config::SidebarListenMode::Today => {
+                // Today: extract today's entry from weekly report + song count
+                let duration_min = match self.api.listen_data_realtime_report("week").await {
+                    Ok(resp) => {
+                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        resp.body
+                            .pointer("/data/listenTimeDistributionBlock/durationDetails")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|item| {
+                                        item.get("period")
+                                            .and_then(|p| p.as_str())
+                                            .map(|p| p == today)
+                                            .unwrap_or(false)
+                                    })
+                                    .and_then(|item| item.get("duration"))
+                                    .and_then(|d| d.as_i64())
+                            })
+                            .unwrap_or(0)
+                    }
+                    Err(_) => 0,
+                };
+                let song_count = match self.api.listen_data_today_song().await {
+                    Ok(resp) => resp
+                        .body
+                        .pointer("/data/songDTOs")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.len())
+                        .unwrap_or(0),
+                    Err(_) => 0,
+                };
+                (duration_min, song_count)
             }
-        }
+            crate::data::config::SidebarListenMode::Week => {
+                // Week: sum all daily entries from weekly report
+                let duration_min = match self.api.listen_data_realtime_report("week").await {
+                    Ok(resp) => resp
+                        .body
+                        .pointer("/data/listenTimeDistributionBlock/durationDetails")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("duration").and_then(|d| d.as_i64()))
+                                .sum::<i64>()
+                        })
+                        .unwrap_or(0),
+                    Err(_) => 0,
+                };
+                (duration_min, 0)
+            }
+            crate::data::config::SidebarListenMode::Month => {
+                // Month: sum all daily entries from monthly report
+                let duration_min = match self.api.listen_data_realtime_report("month").await {
+                    Ok(resp) => resp
+                        .body
+                        .pointer("/data/listenTimeDistributionBlock/durationDetails")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("duration").and_then(|d| d.as_i64()))
+                                .sum::<i64>()
+                        })
+                        .unwrap_or(0),
+                    Err(_) => 0,
+                };
+                (duration_min, 0)
+            }
+            crate::data::config::SidebarListenMode::Year => {
+                // Year: use year report (playDuration is in seconds, convert to minutes)
+                let duration_min = match self.api.listen_data_year_report().await {
+                    Ok(resp) => {
+                        let current_year = chrono::Local::now().format("%Y").to_string();
+                        resp.body
+                            .pointer("/data/yearItems")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|item| {
+                                        item.get("year")
+                                            .and_then(|y| y.as_i64())
+                                            .map(|y| y.to_string() == current_year)
+                                            .unwrap_or(false)
+                                    })
+                                    .and_then(|item| item.get("playDuration"))
+                                    .and_then(|d| d.as_i64())
+                            })
+                            .map(|secs| secs / 60)
+                            .unwrap_or(0)
+                    }
+                    Err(_) => 0,
+                };
+                (duration_min, 0)
+            }
+        };
+
+        self.home_sidebar.api_listen_duration_min = duration_min;
+        self.home_sidebar.api_today_song_count = song_count;
     }
 
-    fn save_listen_stats(&self) {
-        if let Ok(data) = serde_json::to_string(&self.listen_stats) {
-            let _ = fs::write(&self.listen_stats_path, data);
-        }
-    }
-
-    fn accumulate_today_listen(&mut self, secs: i64) {
-        if secs < 30 {
-            return;
-        }
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        *self.listen_stats.records.entry(today).or_insert(0) += secs;
-        self.save_listen_stats();
-    }
-
-    fn today_string() -> String {
-        chrono::Local::now().format("%Y-%m-%d").to_string()
-    }
-
-    fn today_secs(&self) -> i64 {
-        self.listen_stats.records.get(&Self::today_string()).copied().unwrap_or(0)
-    }
-
-    fn week_secs(&self) -> i64 {
-        let today = chrono::Local::now();
-        let weekday = today.format("%u").to_string().parse::<i64>().unwrap_or(1);
-        let start = today - chrono::Duration::days(weekday);
-        (0..=6)
-            .map(|d| {
-                let date = (start + chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
-                self.listen_stats.records.get(&date).copied().unwrap_or(0)
-            })
-            .sum()
-    }
-
-    fn month_secs(&self) -> i64 {
-        let first_of_month = chrono::Local::now().format("%Y-%m-01").to_string();
-        let today = Self::today_string();
-        self.listen_stats
-            .records
-            .iter()
-            .filter(|(k, _)| k.as_str() >= first_of_month.as_str() && k.as_str() <= today.as_str())
-            .map(|(_, v)| v)
-            .sum()
-    }
-
-    fn year_secs(&self) -> i64 {
-        let year = chrono::Local::now().format("%Y").to_string();
-        self.listen_stats
-            .records
-            .iter()
-            .filter(|(k, _)| k.starts_with(&year))
-            .map(|(_, v)| v)
-            .sum()
-    }
-
-    fn sidebar_listen_secs(&self, mode: crate::data::config::SidebarListenMode) -> i64 {
-        match mode {
-            crate::data::config::SidebarListenMode::Today => self.today_secs(),
-            crate::data::config::SidebarListenMode::Week => self.week_secs(),
-            crate::data::config::SidebarListenMode::Month => self.month_secs(),
-            crate::data::config::SidebarListenMode::Year => self.year_secs(),
+    fn build_sidebar_status_line(&self) -> String {
+        let min = self.home_sidebar.api_listen_duration_min;
+        let count = self.home_sidebar.api_today_song_count;
+        let mode = self.config.sidebar_listen_mode;
+        let mode_label = mode.label(&self.config.language);
+        if min > 0 || count > 0 {
+            let min_text = if min >= 60 {
+                let h = min / 60;
+                let m = min % 60;
+                match self.config.language {
+                    Language::Zh => format!("{}时{}分", h, m),
+                    Language::En => format!("{}h {}m", h, m),
+                }
+            } else {
+                match self.config.language {
+                    Language::Zh => format!("{}分", min),
+                    Language::En => format!("{}m", min),
+                }
+            };
+            if matches!(mode, crate::data::config::SidebarListenMode::Today) && count > 0 {
+                match self.config.language {
+                    Language::Zh => format!("{}听歌 {} · {}首", mode_label, min_text, count),
+                    Language::En => format!("{} {} · {} songs", mode_label, min_text, count),
+                }
+            } else {
+                match self.config.language {
+                    Language::Zh => format!("{}听歌 {}", mode_label, min_text),
+                    Language::En => format!("{} {}", mode_label, min_text),
+                }
+            }
+        } else {
+            match self.config.language {
+                Language::Zh => format!("{}暂无听歌数据", mode_label),
+                Language::En => format!("No listening data {}", mode_label.to_lowercase()),
+            }
         }
     }
 
@@ -4445,8 +4507,6 @@ cloud_song_ids: HashSet::new(),
             main_cava_bars: vec![0.0; 20],
             main_cava_last_tick: Instant::now(),
 cover_cache_dir,
-            listen_stats_path: cache_root.join("listen_stats.json"),
-            listen_stats: ListenStats { records: std::collections::HashMap::new() },
             rich_lyrics_overrides: HashMap::new(),
             rich_lyrics_overrides_dir: Some(cache_root.join("tmplayer_matched_overrides")),
             rich_lyrics_overrides_cache: HashMap::new(),
@@ -4580,8 +4640,6 @@ cover_cache_dir,
             "[START-DEBUG] +{:?} after local library scan/count",
             t_app.elapsed()
         );
-
-        app.load_listen_stats();
 
         if let Some(cookie) = saved_cookie {
             let t0 = std::time::Instant::now();
@@ -6260,22 +6318,8 @@ cover_cache_dir,
             || !self.home_sidebar.collected_playlists.is_empty()
         {
             self.home_sidebar.reset_focus();
-            let mode = self.config.sidebar_listen_mode;
-            let secs = self.sidebar_listen_secs(mode);
-            let label = mode.label(&self.config.language);
-            self.home_sidebar.status_line = if secs > 0 {
-                let hours = secs / 3600;
-                let minutes = (secs % 3600) / 60;
-                match self.config.language {
-                    Language::Zh => format!("{}听歌时长：{}时{}分", label, hours, minutes),
-                    Language::En => format!("{}'s listening: {}h {}m", label, hours, minutes),
-                }
-            } else {
-                match self.config.language {
-                    Language::Zh => format!("{}听歌时长：暂无数据", label),
-                    Language::En => format!("{}'s listening: no data yet", label),
-                }
-            };
+            self.fetch_sidebar_listen_stats().await;
+            self.home_sidebar.status_line = self.build_sidebar_status_line();
             self.home.status_line = self.home_sidebar.status_line.clone();
             return;
         }
@@ -7566,7 +7610,6 @@ fn scrobble_level(&self) -> &'static str {
 async fn play_next_after_finish(&mut self) {
          let len = self.queue_lock().tracks.len();
          let duration = self.scrobble_start_time.map(|start| start.elapsed().as_secs() as i64).unwrap_or(0);
-         self.accumulate_today_listen(duration);
          let scrobble_song_id = self.scrobble_online_song_id.clone();
          if len == 0 {
              if let Some(track) = self.now_playing.take() {
@@ -7652,9 +7695,8 @@ async fn play_queue_index(&mut self, index: usize, announce: bool) {
               (Some(song_id), duration, current.duration_ms)
           } else {
               (None, 0, 0)
-          };
-           self.accumulate_today_listen(prev_duration);
-           if let Some(ref sid) = prev_song_id {
+           };
+            if let Some(ref sid) = prev_song_id {
               self.scrobble_v1_end(sid, prev_duration, prev_total_ms).await;
           }
           self.scrobble_start_time = None;
@@ -7747,9 +7789,6 @@ self.trim_non_current_cover_memory(index);
 
         let quality = self.config.audio_quality.as_api_level();
 let fail = move |err, app: &mut Self| {
-             if let Some(start) = app.scrobble_start_time {
-                 app.accumulate_today_listen(start.elapsed().as_secs() as i64);
-             }
              app.now_playing_liked = false;
              app.playback_state = PlaybackRuntimeState::Stopped;
              app.scrobble_start_time = None;
@@ -8144,13 +8183,10 @@ let fail = move |err, app: &mut Self| {
                     }
                 }
 Err(err) => {
-                      if let Some(start) = self.scrobble_start_time {
-                          self.accumulate_today_listen(start.elapsed().as_secs() as i64);
-                      }
-                      self.now_playing = None;
-                      self.playback_state = PlaybackRuntimeState::Stopped;
-                      self.scrobble_start_time = None;
-                      self.scrobble_online_song_id = None;
+                       self.now_playing = None;
+                       self.playback_state = PlaybackRuntimeState::Stopped;
+                       self.scrobble_start_time = None;
+                       self.scrobble_online_song_id = None;
                     self.set_runtime_status(format!(
                         "{}: {}",
                         self.lang_text("播放失败", "Playback failed"),
@@ -9018,6 +9054,15 @@ Err(err) => {
         }
     }
 
+    pub fn is_now_playing_local_track(&self, song_id: &str, file_path: &str) -> bool {
+        match &self.now_playing {
+            Some(now) if now.song_id == song_id => {
+                now.file_path.as_ref().map(|p| p.to_string_lossy().into_owned()) == Some(file_path.to_string())
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_next_up_song(&self, song_id: Option<&str>) -> bool {
         match (self.queue_lock().next_up_song_id.as_deref(), song_id) {
             (Some(next), Some(song_id)) => next == song_id,
@@ -9055,7 +9100,7 @@ Err(err) => {
     }
 
     fn refresh_local_copy_after_metadata_save(&mut self, path: &std::path::Path) {
-        if let Some((title, artist, album, duration_ms)) =
+        if let Some((title, artist, album, duration_ms, bitrate_kbps, sample_rate, bit_depth, musicbrainz_track_id)) =
             crate::local_library::read_lightweight_metadata(path)
         {
             for track in self.local_library.library.tracks.iter_mut() {
@@ -9064,6 +9109,13 @@ Err(err) => {
                     track.artist = artist.clone();
                     track.album = album.clone();
                     track.duration_ms = duration_ms;
+                    track.bitrate_kbps = bitrate_kbps;
+                    track.sample_rate = sample_rate;
+                    track.bit_depth = bit_depth;
+                    if musicbrainz_track_id.is_some() {
+                        track.musicbrainz_track_id = musicbrainz_track_id.clone();
+                        track.song_id = musicbrainz_track_id.clone().unwrap_or_else(|| track.song_id.clone());
+                    }
                 }
             }
             let mut changed = false;
@@ -9168,14 +9220,13 @@ Err(err) => {
         if self.local_match_loading {
             return;
         }
-        let jobs: Vec<(String, String, String, i64, String, Option<String>)> = self
+        let jobs: Vec<(String, String, String, i64, String, String)> = self
             .local_library
             .library
             .tracks
             .iter()
             .filter(|t| {
-                let has_id = crate::data::metadata::read_song_id(&t.file_path).is_some();
-                !has_id && !self.local_match_started.contains(&t.song_id)
+                t.song_id.starts_with("local_") && !self.local_match_started.contains(&t.song_id)
             })
             .map(|t| {
                 (
@@ -9184,7 +9235,7 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
-                    crate::data::metadata::read_song_id(&t.file_path),
+                    t.song_id.clone(),
                 )
             })
             .collect();
@@ -9221,7 +9272,7 @@ Err(err) => {
             ));
             return;
         }
-        let jobs: Vec<(String, String, String, i64, String, Option<String>)> = self
+        let jobs: Vec<(String, String, String, i64, String, String)> = self
             .local_library
             .library
             .tracks
@@ -9233,7 +9284,7 @@ Err(err) => {
                     t.artist.clone(),
                     t.duration_ms,
                     t.album.clone(),
-                    crate::data::metadata::read_song_id(&t.file_path),
+                    t.song_id.clone(),
                 )
             })
             .collect();
@@ -9287,14 +9338,11 @@ Err(err) => {
                             .iter_mut()
                             .find(|t| t.song_id == result.key)
                         {
-                            if track.online_song_id.as_deref() != Some(sid.as_str()) {
+                            if track.song_id.starts_with("local_") {
                                 let path = track.file_path.clone();
-                                let has_id =
-                                    crate::data::metadata::read_song_id(&path).is_some();
-                                if !has_id {
-                                    let _ = crate::data::metadata::write_song_id(&path, &sid);
-                                    track.online_song_id = Some(sid);
-                                }
+                                let _ = crate::data::metadata::write_song_id(&path, &sid);
+                                track.song_id = sid.clone();
+                                track.musicbrainz_track_id = Some(sid);
                             }
                         }
                     }
@@ -9656,25 +9704,14 @@ async fn match_local_track_online_by_id(
     /// and scoring results. Returns (online_id, cover_url, title, artist, album) if a good match
     /// is found.
     pub(crate) async fn match_local_track_online(&mut self, track: &PlaybackTrack) -> Option<(String, Option<String>, String, String, String)> {
-        // 1. File-metadata id (MusicBrainzRecordingId / online_song_id) is the
-        // authoritative match source; an invalid id is a clean no-match.
-        let local_track = self
-            .local_library
-            .library
-            .tracks
-            .iter()
-            .find(|t| t.song_id == track.song_id);
-        if let Some(lt) = local_track {
-            // File-metadata id is the authoritative source; re-read it live so
-            // a stale in-memory `online_song_id` cache never misdirects I/Alt+I.
-            if let Some(id) = crate::data::metadata::read_song_id(&lt.file_path) {
-                return match Self::match_local_track_online_by_id(&mut self.api, &id).await {
-                    LocalMatchOutcome::Matched(Some(m)) => Some(m),
-                    _ => None,
-                };
-            }
+        // 1. song_id that is NOT a path-hash is the authoritative online ID.
+        if !track.song_id.starts_with("local_") {
+            return match Self::match_local_track_online_by_id(&mut self.api, &track.song_id).await {
+                LocalMatchOutcome::Matched(Some(m)) => Some(m),
+                _ => None,
+            };
         }
-        // 2. No id in the file: search, then persist the matched id back to the file.
+        // 2. No embedded id: search, then persist the matched id back to the file.
         let matched = Self::match_local_track_online_free(
             &mut self.api,
             &track.title,
@@ -9684,25 +9721,18 @@ async fn match_local_track_online_by_id(
         )
         .await;
         if let Some((sid, _, _, _, _)) = &matched {
-            let lt = self
+            if let Some(t) = self
                 .local_library
                 .library
                 .tracks
-                .iter()
-                .find(|t| t.song_id == track.song_id);
-            if let Some(lt) = lt {
-                if lt.online_song_id.as_deref() != Some(sid.as_str()) {
-                    let path = lt.file_path.clone();
+                .iter_mut()
+                .find(|t| t.song_id == track.song_id)
+            {
+                if t.song_id.starts_with("local_") {
+                    let path = t.file_path.clone();
                     let _ = crate::data::metadata::write_song_id(&path, sid);
-                    if let Some(t) = self
-                        .local_library
-                        .library
-                        .tracks
-                        .iter_mut()
-                        .find(|t| t.song_id == track.song_id)
-                    {
-                        t.online_song_id = Some(sid.clone());
-                    }
+                    t.song_id = sid.clone();
+                    t.musicbrainz_track_id = Some(sid.clone());
                 }
             }
         }
@@ -9729,9 +9759,9 @@ async fn match_local_track_online_by_id(
                 Some((sid, url, online_title, online_artist, online_album)) => {
                     let merged = PlaybackTrack {
                         song_id: sid.clone(),
-                        title: online_title,
-                        artist: online_artist,
-                        album: online_album,
+                        title: if online_title.is_empty() { track.title } else { online_title },
+                        artist: if online_artist.is_empty() { track.artist } else { online_artist },
+                        album: if online_album.is_empty() { track.album } else { online_album },
                         cover_url: url.or(track.cover_url.clone()),
                         ..track
                     };
@@ -10677,6 +10707,13 @@ async fn match_local_track_online_by_id(
                     let _ = self.config.save();
                 }
             }
+            5 => {
+                if delta != 0 {
+                    self.config.download_quality =
+                        self.config.download_quality.cycle(delta, self.vip_audio_unlocked);
+                    let _ = self.config.save();
+                }
+            }
             _ => {}
         }
     }
@@ -11259,8 +11296,13 @@ async fn match_local_track_online_by_id(
                                     .tracks
                                     .iter()
                                     .find(|lt| &lt.file_path == fp)
-                                    .and_then(|lt| lt.online_song_id.clone())
-                                    .or_else(|| crate::data::metadata::read_song_id(fp))
+                                    .and_then(|lt| {
+                                        if !lt.song_id.starts_with("local_") {
+                                            Some(lt.song_id.clone())
+                                        } else {
+                                            None
+                                        }
+                                    })
                                 {
                                     buf = id;
                                 }
@@ -11973,9 +12015,9 @@ async fn match_local_track_online_by_id(
                 lrc_path: local.lrc_path.clone(),
                 file_name: local.file_path.file_name().map(|n| n.to_string_lossy().to_string()),
                 file_size: std::fs::metadata(&local.file_path).ok().map(|m| m.len()),
-                bitrate_kbps: None,
-                sample_rate: None,
-                bit_depth: None,
+                bitrate_kbps: local.bitrate_kbps,
+                sample_rate: local.sample_rate,
+                bit_depth: local.bit_depth,
             }
         }).collect();
         self.queue_lock().next_up_song_id = None;
@@ -14254,11 +14296,8 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
         self.clear_queue_filter_state();
 self.queue_lock().tracks.clear();
         self.queue_lock().index = None;
-          if let Some(start) = self.scrobble_start_time {
-              self.accumulate_today_listen(start.elapsed().as_secs() as i64);
-          }
-          self.playback_state = PlaybackRuntimeState::Stopped;
-          self.scrobble_online_song_id = None;
+           self.playback_state = PlaybackRuntimeState::Stopped;
+           self.scrobble_online_song_id = None;
         self.playback_repeat_mode = PlaybackRepeatMode::Sequence;
 
         self.refresh_qr_login().await;
@@ -15494,9 +15533,6 @@ self.queue_lock().tracks.clear();
                 .map(|np| np.song_id == song_id)
                 .unwrap_or(false);
             if is_playing {
-                if let Some(start) = self.scrobble_start_time {
-                    self.accumulate_today_listen(start.elapsed().as_secs() as i64);
-                }
                 self.audio_player.stop();
                 self.playback_state = PlaybackRuntimeState::Stopped;
                 self.scrobble_start_time = None;
@@ -15561,9 +15597,6 @@ self.queue_lock().tracks.clear();
             .map(|np| np.song_id == song_id)
             .unwrap_or(false);
 if is_playing {
-              if let Some(start) = self.scrobble_start_time {
-                  self.accumulate_today_listen(start.elapsed().as_secs() as i64);
-              }
 self.audio_player.stop();
               self.playback_state = PlaybackRuntimeState::Stopped;
               self.scrobble_start_time = None;
@@ -15672,25 +15705,8 @@ self.audio_player.stop();
             self.start_cloud_disk_fetch(false);
             self.home_sidebar.clamp_focus();
 
-            // Listening duration from local accumulation
-            let mode = self.config.sidebar_listen_mode;
-            let listen_secs = self.sidebar_listen_secs(mode);
-            let label = mode.label(&self.config.language);
-
-            let created_count = self.home_sidebar.created_playlists.len().saturating_sub(1);
-            self.home_sidebar.status_line = if listen_secs > 0 {
-                let hours = listen_secs / 3600;
-                let minutes = (listen_secs % 3600) / 60;
-                match self.config.language {
-                    Language::Zh => format!("{}听歌时长：{}时{}分", label, hours, minutes),
-                    Language::En => format!("{}'s listening: {}h {}m", label, hours, minutes),
-                }
-            } else {
-                match self.config.language {
-                    Language::Zh => format!("{}听歌时长：暂无数据", label),
-                    Language::En => format!("{}'s listening: no data yet", label),
-                }
-            };
+            self.fetch_sidebar_listen_stats().await;
+            self.home_sidebar.status_line = self.build_sidebar_status_line();
 
             Ok(())
         })()
@@ -16839,7 +16855,7 @@ fn tick_cloud_upload(&mut self) {
                     // local-copy validation. Best-effort: fall back to unknown.
                     let (file_duration_ms, file_album) =
                         crate::local_library::read_lightweight_metadata(&dest_path)
-                            .map(|(_, _, album, duration_ms)| (duration_ms, album))
+                            .map(|(_, _, album, duration_ms, ..)| (duration_ms, album))
                             .unwrap_or((0, String::new()));
                     self.downloaded_songs.insert(
                         task.song_id.clone(),
@@ -17314,7 +17330,7 @@ fn tick_cloud_upload(&mut self) {
         artist: &str,
         duration_ms: i64,
     ) {
-        let quality = self.config.audio_quality.as_api_level().to_string();
+        let quality = self.config.download_quality.as_api_level().to_string();
         let url_result = match self.api.song_stream_url_with_quality(song_id, &quality).await {
             Ok(result) => result,
             Err(err) => {
@@ -17340,6 +17356,7 @@ fn tick_cloud_upload(&mut self) {
             file_name,
             file_size: url_result.size,
             quality,
+            selected_quality: self.config.download_quality,
             url: url_result.url,
             format_type: url_result.format_type,
             duration_ms,
@@ -17912,8 +17929,9 @@ fn tick_cloud_upload(&mut self) {
                         .iter_mut()
                         .find(|t| t.file_path == info.path)
                     {
-                        if track.online_song_id.as_deref() != Some(id.as_str()) {
-                            track.online_song_id = Some(id);
+                        if track.song_id.starts_with("local_") {
+                            track.song_id = id.clone();
+                            track.musicbrainz_track_id = Some(id);
                         }
                     }
                 }
@@ -18130,8 +18148,13 @@ fn tick_cloud_upload(&mut self) {
                                         .tracks
                                         .iter()
                                         .find(|lt| &lt.file_path == &fp)
-                                        .and_then(|lt| lt.online_song_id.clone())
-                                        .or_else(|| crate::data::metadata::read_song_id(&fp))
+                                        .and_then(|lt| {
+                                            if !lt.song_id.starts_with("local_") {
+                                                Some(lt.song_id.clone())
+                                            } else {
+                                                None
+                                            }
+                                        })
                                 })
                                 .unwrap_or_default();
                             self.save_metadata_id_input = Some(buf);
@@ -18199,48 +18222,80 @@ fn tick_cloud_upload(&mut self) {
             }
             KeyCode::Down | KeyCode::Tab => {
                 if let Some(ref mut confirm) = self.download_confirm {
-                    if confirm.focused_config < 1 {
+                    if confirm.focused_config < 2 {
                         confirm.focused_config += 1;
                     }
                 }
             }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Right => {
+                let delta = if key.code == KeyCode::Right { 1 } else { -1 };
                 let focus = self
                     .download_confirm
                     .as_ref()
                     .map(|c| c.focused_config)
                     .unwrap_or(0);
-                if focus == 1 {
-                    self.config.download_action = self.config.download_action.cycle(-1);
-                    if let Some(ref mut confirm) = self.download_confirm {
-                        confirm.download_action = self.config.download_action;
+                match focus {
+                    0 => {
+                        // Quality: cycle and re-fetch URL + size
+                        let (song_id, new_quality) = {
+                            let Some(confirm) = self.download_confirm.as_mut() else {
+                                return;
+                            };
+                            confirm.selected_quality = confirm
+                                .selected_quality
+                                .cycle(delta, self.vip_audio_unlocked);
+                            (
+                                confirm.song_id.clone(),
+                                confirm.selected_quality,
+                            )
+                        };
+                        let level = new_quality.as_api_level().to_string();
+                        match self.api.song_stream_url_with_quality(&song_id, &level).await {
+                            Ok(result) => {
+                                let new_file_name = self.compute_download_file_name(
+                                    &self.download_confirm.as_ref().unwrap().title,
+                                    &self.download_confirm.as_ref().unwrap().artist,
+                                    &result.format_type,
+                                    &result.url,
+                                );
+                                if let Some(confirm) = self.download_confirm.as_mut() {
+                                    confirm.quality = level;
+                                    confirm.file_size = result.size;
+                                    confirm.url = result.url;
+                                    confirm.format_type = result.format_type;
+                                    confirm.file_name = new_file_name;
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(confirm) = self.download_confirm.as_mut() {
+                                    confirm.file_size = 0;
+                                }
+                                self.set_toast(format!(
+                                    "{}: {}",
+                                    self.lang_text("获取下载地址失败", "Failed to get download URL"),
+                                    err
+                                ));
+                            }
+                        }
                     }
-                } else {
-                    self.config.write_metadata_after_download = self
-                        .config
-                        .write_metadata_after_download
-                        .cycle(-1);
-                }
-                let _ = self.config.save();
-            }
-            KeyCode::Right => {
-                let focus = self
-                    .download_confirm
-                    .as_ref()
-                    .map(|c| c.focused_config)
-                    .unwrap_or(0);
-                if focus == 1 {
-                    self.config.download_action = self.config.download_action.cycle(1);
-                    if let Some(ref mut confirm) = self.download_confirm {
-                        confirm.download_action = self.config.download_action;
+                    1 => {
+                        // Write metadata
+                        self.config.write_metadata_after_download = self
+                            .config
+                            .write_metadata_after_download
+                            .cycle(delta);
+                        let _ = self.config.save();
                     }
-                } else {
-                    self.config.write_metadata_after_download = self
-                        .config
-                        .write_metadata_after_download
-                        .cycle(1);
+                    2 => {
+                        // Download action
+                        self.config.download_action = self.config.download_action.cycle(delta);
+                        if let Some(ref mut confirm) = self.download_confirm {
+                            confirm.download_action = self.config.download_action;
+                        }
+                        let _ = self.config.save();
+                    }
+                    _ => {}
                 }
-                let _ = self.config.save();
             }
             _ => {}
         }
@@ -19248,22 +19303,65 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
 
     /// 登录后（或切换到已保存账号后）的公共初始化流程，并把当前账号写入会话存储。
     async fn complete_login_flow(&mut self, text: &str) {
-        self.refresh_vip_audio_access().await;
-        let _ = self.refresh_liked_song_cache().await;
-        self.home_sidebar = HomeSidebarState::default();
-        // home_sidebar 重置会清空启动时从 config 填好的本地路径，登录后重新回填。
-        self.home_sidebar.local_dirs = self.config.local_library_dirs.clone();
-        for dir in &self.home_sidebar.local_dirs {
-            let p = std::path::Path::new(dir);
-            if p.is_dir() {
-                let count = self.count_songs_in_dir(p);
-                self.home_sidebar.local_dir_counts.insert(dir.clone(), count);
+        // 保存启动时已计算的本地目录计数，重置后恢复（避免重复 WalkDir）
+        let saved_dir_counts = std::mem::take(&mut self.home_sidebar.local_dir_counts);
+
+        // 并行网络调用：VIP 检查 + (账号解析+喜爱列表) 两条独立管线
+        let api_vip = self.api.clone();
+        let api_acct = self.api.clone();
+        let (vip_result, acct_result) = tokio::join!(
+            async move {
+                let mut api = api_vip;
+                let mut unlocked = false;
+                if let Ok(response) = api.vip_info_v2().await {
+                    unlocked = response_indicates_vip(&response);
+                }
+                if !unlocked {
+                    if let Ok(response) = api.vip_info().await {
+                        unlocked = response_indicates_vip(&response);
+                    }
+                }
+                unlocked
+            },
+            async move {
+                let mut api = api_acct;
+                let account = match api.user_account().await {
+                    Ok(v) if response_code(&v) == 200 => v,
+                    _ => match api.login_status().await {
+                        Ok(v) if response_code(&v) == 200 => v,
+                        _ => return None,
+                    },
+                };
+                let uid = extract_current_user_id(&account)?;
+                let name = extract_current_user_name(&account);
+                // 并行取喜爱列表
+                let like_ids = match api.likelist(&uid).await {
+                    Ok(resp) if response_code(&resp) == 200 => {
+                        parse_likelist_song_ids(&resp.body)
+                    }
+                    _ => std::collections::HashSet::new(),
+                };
+                Some((uid, name, like_ids))
             }
-        }
+        );
+
+        self.vip_audio_unlocked = vip_result;
+        self.set_audio_quality(self.config.audio_quality);
+
+        self.home_sidebar = HomeSidebarState::default();
+        self.home_sidebar.local_dirs = self.config.local_library_dirs.clone();
+        self.home_sidebar.local_dir_counts = saved_dir_counts;
         self.cloud_song_ids.clear();
         self.cloud_disk_loading = false;
         self.cloud_disk_fetch_rx = None;
-        if let Ok(uid) = self.resolve_current_user_id().await {
+
+        if let Some((uid, name, like_ids)) = acct_result {
+            self.home_sidebar.user_id = Some(uid.clone());
+            if let Some(n) = name {
+                self.home_sidebar.user_name = n;
+            }
+            self.liked_song_ids = like_ids;
+            self.last_liked_song_cache_at = Some(Instant::now());
             self.activate_user_caches(&uid);
             if let Some(cookie) = self.session_cookie.clone() {
                 let _ = crate::data::session::save_account(
@@ -19274,16 +19372,85 @@ fn start_playlist_detail_fetch(&mut self, playlist_id: &str, ids: Vec<String>) {
                 );
             }
         }
+
+        self.refresh_now_playing_like_state().await;
         self.playlist_detail_fetch_loading = false;
         self.playlist_detail_fetch_rx = None;
         self.playlist_detail_fetch_playlist_id = None;
         self.playlist_section_return_snapshot = None;
         self.home.status_line = text.to_string();
         self.begin_startup_loading();
-        self.load_cloud_disk_summary().await;
+        // 侧边栏听歌统计改为后台 spawn，不阻塞启动
+        let api_listen = self.api.clone();
+        let listen_mode = self.config.sidebar_listen_mode;
+        let listen_handle = tokio::spawn(async move {
+            let mut api = api_listen;
+            let (duration_min, song_count) = match listen_mode {
+                crate::data::config::SidebarListenMode::Today => {
+                    let d = match api.listen_data_realtime_report("week").await {
+                        Ok(resp) => {
+                            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                            resp.body.pointer("/data/listenTimeDistributionBlock/durationDetails")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().find(|item| {
+                                        item.get("period").and_then(|p| p.as_str()).map(|p| p == today).unwrap_or(false)
+                                    }).and_then(|item| item.get("duration")).and_then(|d| d.as_i64())
+                                }).unwrap_or(0)
+                        }
+                        Err(_) => 0,
+                    };
+                    let c = match api.listen_data_today_song().await {
+                        Ok(resp) => resp.body.pointer("/data/songDTOs").and_then(|v| v.as_array()).map(|arr| arr.len()).unwrap_or(0),
+                        Err(_) => 0,
+                    };
+                    (d, c)
+                }
+                crate::data::config::SidebarListenMode::Week => {
+                    let d = match api.listen_data_realtime_report("week").await {
+                        Ok(resp) => resp.body.pointer("/data/listenTimeDistributionBlock/durationDetails")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|item| item.get("duration").and_then(|d| d.as_i64())).sum())
+                            .unwrap_or(0),
+                        Err(_) => 0,
+                    };
+                    (d, 0)
+                }
+                crate::data::config::SidebarListenMode::Month => {
+                    let d = match api.listen_data_realtime_report("month").await {
+                        Ok(resp) => resp.body.pointer("/data/listenTimeDistributionBlock/durationDetails")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|item| item.get("duration").and_then(|d| d.as_i64())).sum())
+                            .unwrap_or(0),
+                        Err(_) => 0,
+                    };
+                    (d, 0)
+                }
+                crate::data::config::SidebarListenMode::Year => {
+                    let d = match api.listen_data_year_report().await {
+                        Ok(resp) => {
+                            let current_year = chrono::Local::now().format("%Y").to_string();
+                            resp.body.pointer("/data/yearItems").and_then(|v| v.as_array())
+                                .and_then(|arr| arr.iter().find(|item| {
+                                    item.get("year").and_then(|y| y.as_i64()).map(|y| y.to_string() == current_year).unwrap_or(false)
+                                }).and_then(|item| item.get("playDuration")).and_then(|d| d.as_i64()))
+                                .map(|secs| secs / 60).unwrap_or(0)
+                        }
+                        Err(_) => 0,
+                    };
+                    (d, 0)
+                }
+            };
+            (duration_min, song_count)
+        });
         self.start_cloud_disk_fetch(false);
         if let Err(err) = self.load_home_recommendations().await {
             self.home.status_line = format!("{}，推荐歌单加载失败: {}", text, err);
+        }
+        // 回收听歌统计结果
+        if let Ok((duration_min, song_count)) = listen_handle.await {
+            self.home_sidebar.api_listen_duration_min = duration_min;
+            self.home_sidebar.api_today_song_count = song_count;
         }
         self.finish_startup_loading();
         self.try_restore_playback_memory().await;

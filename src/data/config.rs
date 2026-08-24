@@ -102,6 +102,7 @@ pub enum ListSortMode {
     Liked,
     Cloud,
     Downloaded,
+    Bitrate,
 }
 
 impl ListSortMode {
@@ -127,6 +128,8 @@ impl ListSortMode {
             (Self::Cloud, Language::En) => "Cloud",
             (Self::Downloaded, Language::Zh) => "已下载",
             (Self::Downloaded, Language::En) => "Downloaded",
+            (Self::Bitrate, Language::Zh) => "码率",
+            (Self::Bitrate, Language::En) => "Bitrate",
         }
     }
 
@@ -221,6 +224,8 @@ pub fn next_local_sort(
         (ListSortMode::Liked, ListSortDirection::Descending),
         (ListSortMode::Cloud, ListSortDirection::Ascending),
         (ListSortMode::Cloud, ListSortDirection::Descending),
+        (ListSortMode::Bitrate, ListSortDirection::Ascending),
+        (ListSortMode::Bitrate, ListSortDirection::Descending),
     ];
     next_in_cycle(mode, direction, CYCLE)
 }
@@ -416,6 +421,9 @@ pub struct Config {
 
     #[serde(default = "default_audio_quality")]
     pub audio_quality: AudioQuality,
+
+    #[serde(default = "default_audio_quality")]
+    pub download_quality: AudioQuality,
 
     #[serde(default)]
     pub playback_memory: bool,
@@ -1205,6 +1213,7 @@ impl Default for Config {
             default_opening_title: String::new(),
             language: default_language(),
             audio_quality: default_audio_quality(),
+            download_quality: default_audio_quality(),
             playback_memory: false,
             show_hints: default_show_hints(),
             home_more_recommend: false,
@@ -1376,6 +1385,7 @@ impl Config {
             || !raw.contains("proxy_address")
             || !raw.contains("download_path")
             || !raw.contains("download_artist_separator")
+            || !raw.contains("download_quality")
             || !raw.contains("rename_multi_value_separator")
             || !raw.contains("keybind_download_song")
             || !raw.contains("keybind_download_current_song")

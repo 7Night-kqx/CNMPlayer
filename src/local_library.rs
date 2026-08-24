@@ -2,7 +2,7 @@ use crate::app::PlaybackTrack;
 use crate::app::state::LyricLine;
 use anyhow::Result;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 4;
 const CACHE_FILE: &str = "library-v1.json";
 
 static SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "ogg", "wav", "m4a", "aac", "opus", "wma"];
@@ -53,7 +53,13 @@ struct CacheEntry {
     album: String,
     duration_millis: u64,
     #[serde(default)]
-    online_song_id: Option<String>,
+    bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    bit_depth: Option<u32>,
+    #[serde(default)]
+    musicbrainz_track_id: Option<String>,
 }
 
 fn cache_dir() -> PathBuf {
@@ -111,14 +117,31 @@ pub struct LocalTrack {
     pub lrc_path: Option<PathBuf>,
     pub mtime: u64,
     pub added: u64,
-    /// 本地文件元数据里手动/自动写入的网易云歌曲 ID（自定义 tag `song_id`）。
-    pub online_song_id: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    /// MUSICBRAINZ_TRACKID 原始值（优先用作 song_id）。
+    pub musicbrainz_track_id: Option<String>,
 }
 
-pub(crate) fn read_lightweight_metadata(path: &Path) -> Option<(String, String, String, i64)> {
+pub(crate) fn read_lightweight_metadata(path: &Path) -> Option<(String, String, String, i64, Option<u32>, Option<u32>, Option<u32>, Option<String>)> {
     let tagged = lofty::read_from_path(path).ok()?;
     let properties = tagged.properties();
     let duration_ms = properties.duration().as_millis() as i64;
+    let bitrate_kbps = properties.overall_bitrate();
+    let sample_rate = properties.sample_rate();
+    let bit_depth = properties.bit_depth().map(|b| b as u32);
+    let musicbrainz_track_id = tagged
+        .primary_tag()
+        .and_then(|t| t.get_string(ItemKey::MusicBrainzRecordingId))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+        .or_else(|| {
+            tagged
+                .primary_tag()
+                .and_then(|t| crate::data::metadata::netease_id_from_163_tag(t))
+        });
 
     let (title, artist, album) = if let Some(tag) = tagged.primary_tag() {
         (
@@ -143,10 +166,13 @@ pub(crate) fn read_lightweight_metadata(path: &Path) -> Option<(String, String, 
         (name.to_string(), "Unknown Artist".to_string(), "Unknown Album".to_string())
     };
 
-    Some((title, artist, album, duration_ms))
+    Some((title, artist, album, duration_ms, bitrate_kbps, sample_rate, bit_depth, musicbrainz_track_id))
 }
 
-fn song_id_from_path(path: &Path) -> String {
+fn resolve_song_id(path: &Path, musicbrainz_id: Option<&str>) -> String {
+    if let Some(id) = musicbrainz_id {
+        return id.to_string();
+    }
     let path_str = path.to_string_lossy().to_string();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path_str.hash(&mut hasher);
@@ -172,10 +198,9 @@ pub(crate) fn find_lrc_path(path: &Path) -> Option<PathBuf> {
 }
 
 fn read_local_track(path: &Path, mtime: u64, added: u64) -> Option<LocalTrack> {
-    let (title, artist, album, duration_ms) = read_lightweight_metadata(path)?;
-    let song_id = song_id_from_path(path);
+    let (title, artist, album, duration_ms, bitrate_kbps, sample_rate, bit_depth, musicbrainz_track_id) = read_lightweight_metadata(path)?;
+    let song_id = resolve_song_id(path, musicbrainz_track_id.as_deref());
     let lrc_path = find_lrc_path(path);
-    let online_song_id = crate::data::metadata::read_song_id(path);
 
     Some(LocalTrack {
         song_id,
@@ -187,7 +212,10 @@ fn read_local_track(path: &Path, mtime: u64, added: u64) -> Option<LocalTrack> {
         lrc_path,
         mtime,
         added,
-        online_song_id,
+        bitrate_kbps,
+        sample_rate,
+        bit_depth,
+        musicbrainz_track_id,
     })
 }
 
@@ -284,16 +312,6 @@ pub fn build_playback_track(track: &LocalTrack) -> PlaybackTrack {
     let file_size = std::fs::metadata(&track.file_path)
         .ok()
         .map(|m| m.len());
-    let (bitrate_kbps, sample_rate, bit_depth) = {
-        use lofty::file::AudioFile;
-        match lofty::read_from_path(&track.file_path) {
-            Ok(tagged) => {
-                let props = tagged.properties();
-                (props.overall_bitrate(), props.sample_rate(), props.bit_depth().map(|b| b as u32))
-            }
-            Err(_) => (None, None, None),
-        }
-    };
     PlaybackTrack {
         song_id: track.song_id.clone(),
         title: track.title.clone(),
@@ -308,9 +326,9 @@ pub fn build_playback_track(track: &LocalTrack) -> PlaybackTrack {
         lrc_path: track.lrc_path.clone(),
         file_name,
         file_size,
-        bitrate_kbps,
-        sample_rate,
-        bit_depth,
+        bitrate_kbps: track.bitrate_kbps,
+        sample_rate: track.sample_rate,
+        bit_depth: track.bit_depth,
     }
 }
 
@@ -364,7 +382,7 @@ impl LocalLibrary {
                 if let Some(entry) = cache_map.get(path_str.as_ref()) {
                     if entry.mtime == *mtime {
                         // Cache hit — reconstruct from cache without re-reading file
-                        let song_id = song_id_from_path(path);
+                        let song_id = resolve_song_id(path, entry.musicbrainz_track_id.as_deref());
                         let lrc_path = find_lrc_path(path);
                         return Some(LocalTrack {
                             song_id,
@@ -376,7 +394,10 @@ impl LocalLibrary {
                             lrc_path,
                             mtime: *mtime,
                             added: *added,
-                            online_song_id: entry.online_song_id.clone(),
+                            bitrate_kbps: entry.bitrate_kbps,
+                            sample_rate: entry.sample_rate,
+                            bit_depth: entry.bit_depth,
+                            musicbrainz_track_id: entry.musicbrainz_track_id.clone(),
                         });
                     }
                 }
@@ -402,7 +423,10 @@ impl LocalLibrary {
                     artist: t.artist.clone(),
                     album: t.album.clone(),
                     duration_millis: t.duration_ms.max(0) as u64,
-                    online_song_id: t.online_song_id.clone(),
+                    bitrate_kbps: t.bitrate_kbps,
+                    sample_rate: t.sample_rate,
+                    bit_depth: t.bit_depth,
+                    musicbrainz_track_id: t.musicbrainz_track_id.clone(),
                 },
             );
         }
@@ -478,7 +502,10 @@ impl LocalLibrary {
             artist: String::new(),
             album: String::new(),
             duration_millis: 0,
-            online_song_id: None,
+            bitrate_kbps: None,
+            sample_rate: None,
+            bit_depth: None,
+            musicbrainz_track_id: None,
         });
         entry.title = title.to_string();
         entry.artist = artist.to_string();

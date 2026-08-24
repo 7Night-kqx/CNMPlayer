@@ -288,12 +288,14 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
 
     let title = lang("确认下载", "Confirm Download");
     let file_line = format!("{}: {}", lang("文件名", "File Name"), confirm.file_name);
-    let size_text = if confirm.file_size == 0 {
-        lang("未知", "Unknown")
+    let quality_label =
+        settings::audio_quality_label(app, confirm.selected_quality);
+    let size_suffix = if confirm.file_size == 0 {
+        format!(" ({})", lang("未知", "Unknown"))
     } else {
-        format_file_size(confirm.file_size)
+        format!(" ({})", format_file_size(confirm.file_size))
     };
-    let size_line = format!("{}: {}", lang("大小", "Size"), size_text);
+    let quality_line = format!("{}: {}{}", lang("音质", "Quality"), quality_label, size_suffix);
     let meta_mode_label = app
         .config
         .write_metadata_after_download
@@ -312,7 +314,7 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
     let w = ((title
         .width()
         .max(file_line.width())
-        .max(size_line.width())
+        .max(quality_line.width())
         .max(meta_line.width())
         .max(action_line.width())
         .max(hint.width())
@@ -357,8 +359,9 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
             Style::default().fg(app.theme.color_subtext())
         }
     };
-    let meta_style = config_style(focused == 0);
-    let action_style = config_style(focused == 1);
+    let quality_style = config_style(focused == 0);
+    let meta_style = config_style(focused == 1);
+    let action_style = config_style(focused == 2);
     let lines = [
         Line::styled(
             title,
@@ -367,7 +370,7 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Line::styled(file_line, Style::default().fg(app.theme.color_text())),
-        Line::styled(size_line, Style::default().fg(app.theme.color_subtext())),
+        Line::styled(quality_line, quality_style),
         Line::styled(meta_line, meta_style),
         Line::styled(action_line, action_style),
         Line::styled(hint, Style::default().fg(app.theme.color_subtext())),
@@ -475,8 +478,13 @@ fn draw_u_match_dialog(frame: &mut Frame, app: &mut App) {
                         .tracks
                         .iter()
                         .find(|lt| &lt.file_path == fp)
-                        .and_then(|lt| lt.online_song_id.clone())
-                        .or_else(|| crate::data::metadata::read_song_id(fp))
+                        .and_then(|lt| {
+                            if !lt.song_id.starts_with("local_") {
+                                Some(lt.song_id.clone())
+                            } else {
+                                None
+                            }
+                        })
                     {
                         f.song_id = id;
                     }

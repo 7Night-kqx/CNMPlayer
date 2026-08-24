@@ -368,6 +368,8 @@ pub struct TrackDetailRenderParams<'a> {
     /// Path of a matching local copy for an online track (host only; shows "本地/Local"),
     /// with its size in bytes.
     pub local_copy_path: Option<(String, u64)>,
+    /// Audio properties from a local copy for an online track: (bitrate_kbps, sample_rate, bit_depth).
+    pub local_audio: Option<(Option<u32>, Option<u32>, Option<u32>)>,
 }
 
 pub fn render_track_detail_modal(
@@ -470,11 +472,26 @@ pub fn render_track_detail_modal(
         ]));
     }
 
-    if params.is_local {
+    let audio_bitrate = if params.is_local {
+        view.track.bitrate_kbps
+    } else {
+        params.local_audio.and_then(|(br, _, _)| br)
+    };
+    let audio_sample_rate = if params.is_local {
+        view.track.sample_rate
+    } else {
+        params.local_audio.and_then(|(_, sr, _)| sr)
+    };
+    let audio_bit_depth = if params.is_local {
+        view.track.bit_depth
+    } else {
+        params.local_audio.and_then(|(_, _, bd)| bd)
+    };
+    if audio_bitrate.is_some() || audio_sample_rate.is_some() || audio_bit_depth.is_some() {
         let parts = [
-            view.track.bitrate_kbps.map(|v| format!("{} kbps", v)),
-            view.track.sample_rate.map(|v| format!("{} Hz", v)),
-            view.track.bit_depth.map(|v| format!("{} bit", v)),
+            audio_bitrate.map(|v| format!("{} kbps", v)),
+            audio_sample_rate.map(|v| format!("{} Hz", v)),
+            audio_bit_depth.map(|v| format!("{} bit", v)),
         ];
         let info: Vec<&str> = parts.iter().filter_map(|s| s.as_deref()).collect();
         if !info.is_empty() {
