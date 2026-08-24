@@ -29,12 +29,18 @@ use std::time::{Duration, Instant};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let t_total = std::time::Instant::now();
+    eprintln!("[BOOT-DEBUG] +0ms main start");
     ring::default_provider().install_default().unwrap();
     let config = Config::load_or_default()?;
+    eprintln!("[BOOT-DEBUG] +{:?} config loaded", t_total.elapsed());
     let theme = ThemeLoader::load(&config.theme).unwrap_or_default();
+    eprintln!("[BOOT-DEBUG] +{:?} theme loaded", t_total.elapsed());
     let mut app = App::new(config, theme).await?;
+    eprintln!("[BOOT-DEBUG] +{:?} App::new done", t_total.elapsed());
 
     let mut terminal = init_terminal()?;
+    eprintln!("[BOOT-DEBUG] +{:?} init_terminal done", t_total.elapsed());
     let run_result = run_app(&mut terminal, &mut app).await;
     restore_terminal(&mut terminal)?;
     run_result

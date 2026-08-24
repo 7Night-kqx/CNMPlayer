@@ -60,7 +60,7 @@ use player::{AudioPlayer, AudioPlayerState, StreamingRestartPackage, cache_finge
 use recognize_player::RecognizePlayer;
 use streaming::StreamingDownload;
 
-use crate::local_library::{LocalLibrary, LocalTrack};
+use crate::local_library::{CacheEntry, LocalLibrary, LocalTrack};
 
 const MAX_INPUT_LEN: usize = 64;
 const SEARCH_RESULT_PAGE_SIZE: usize = 50;
@@ -3993,10 +3993,12 @@ pub liked_song_ids: HashSet<String>,
      /// `None` value = attempted but no match found.
      /// Keys already queued/attempted so the matcher never re-processes them.
      local_match_started: HashSet<String>,
-     local_match_rx: Option<Receiver<LocalMatchResult>>,
-     local_match_loading: bool,
-     /// Total tracks of the running manual match (`0` when not manual).
-     local_match_total: usize,
+      local_match_rx: Option<Receiver<LocalMatchResult>>,
+      local_match_loading: bool,
+      /// Total tracks of the running manual match (`0` when not manual).
+      local_match_total: usize,
+      /// 后台本地库扫描任务句柄
+      local_scan_rx: Option<tokio::sync::oneshot::Receiver<Vec<LocalTrack>>>,
      /// Matched/completed count of the running manual match.
      local_match_done: usize,
      /// Whether the currently running match was triggered manually (Ctrl+R),
@@ -4323,9 +4325,11 @@ impl App {
     }
 
     pub async fn new(config: Config, theme: Theme) -> Result<Self> {
-        let t_app = std::time::Instant::now();
         let saved_cookie = session::load_cookie().ok().flatten();
+        let t_pre = std::time::Instant::now();
         let audio_player = AudioPlayer::new(&config);
+        eprintln!("[PRE-T0] +{:?} AudioPlayer::new", t_pre.elapsed());
+
 
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -4340,13 +4344,14 @@ impl App {
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(3))
             .build()?;
+        eprintln!("[PRE-T0] +{:?} http_client built", t_pre.elapsed());
+
         let cache_root = resolve_cache_root(&config);
         let cover_cache_dir = cache_root.join(COVER_CACHE_SUBDIR);
         let mpris_bridge = MprisBridge::new(&cache_root, &config.cache);
         if config.cache.clean_on_startup {
             let _ = cleanup_cache_dir(&cover_cache_dir, &config.cache);
         }
-        eprintln!("[START-DEBUG] +{:?} after cleanup_cache_dir", t_app.elapsed());
         let _ = fs::create_dir_all(&cover_cache_dir);
 
         let (cover_fetch_tx, cover_fetch_req_rx) = unbounded_channel();
@@ -4365,6 +4370,8 @@ impl App {
         let (lyric_fetch_res_tx, lyric_fetch_rx) = mpsc::channel::<LyricFetchResult>();
         let worker = loop_lyric_fetch(lyric_fetch_req_rx, lyric_fetch_res_tx, api.clone());
         tokio::spawn(worker);
+        eprintln!("[PRE-T0] +{:?} api + workers spawned", t_pre.elapsed());
+
 
         let mut app = Self {
             config,
@@ -4400,9 +4407,10 @@ cloud_song_ids: HashSet::new(),
             current_user_id: None,
              local_match_started: HashSet::new(),
              local_match_rx: None,
-             local_match_loading: false,
-             local_match_total: 0,
-             local_match_done: 0,
+              local_match_loading: false,
+              local_match_total: 0,
+              local_match_done: 0,
+              local_scan_rx: None,
              local_match_manual: false,
              scrobble_start_time: None,
              scrobble_online_song_id: None,
@@ -4548,6 +4556,9 @@ cover_cache_dir,
             save_metadata_remote_fetch_rx: None,
         };
 
+        eprintln!("[PRE-T0] +{:?} struct literal done", t_pre.elapsed());
+
+
         app.playlist.sort_mode = app.config.playlist_sort_mode;
         app.playlist.sort_direction = app.config.playlist_sort_direction;
         app.local_library.sort_mode = app.config.local_sort_mode;
@@ -4564,6 +4575,8 @@ cover_cache_dir,
                 let _ = cleanup_cache_dir(&dir, &app.config.cache);
             }
         }
+        eprintln!("[PRE-T0] +{:?} override migration done", t_pre.elapsed());
+
 
         if app.config.graphics_protocol == GraphicsProtocol::Kitty {
             if let Ok(queried) = Picker::from_query_stdio() {
@@ -4584,8 +4597,33 @@ cover_cache_dir,
         } else if let Some(protocol) = app.config.graphics_protocol.to_ratatui_protocol() {
             app.graphics_picker.set_protocol_type(protocol);
         }
+        eprintln!("[PRE-T0] +{:?} kitty picker #1 done", t_pre.elapsed());
+
+        if app.config.graphics_protocol == GraphicsProtocol::Kitty {
+            if let Ok(queried) = Picker::from_query_stdio() {
+                if app.config.graphics_protocol.to_ratatui_protocol()
+                    == Some(queried.protocol_type())
+                {
+                    app.graphics_picker = queried;
+                } else {
+                    app.graphics_picker.set_protocol_type(
+                        app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
+                    );
+                }
+            } else {
+                app.graphics_picker.set_protocol_type(
+                    app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
+                );
+            }
+        } else if let Some(protocol) = app.config.graphics_protocol.to_ratatui_protocol() {
+            app.graphics_picker.set_protocol_type(protocol);
+        }
+        eprintln!("[PRE-T0] +{:?} kitty picker #2 done", t_pre.elapsed());
+
 
         app.ensure_main_cava();
+        eprintln!("[PRE-T0] +{:?} ensure_main_cava done", t_pre.elapsed());
+
 
         // Apply proxy at startup if configured
         if app.config.proxy_enabled && !app.config.proxy_address.is_empty() {
@@ -4615,31 +4653,28 @@ cover_cache_dir,
                 "Proxy address empty, disabled",
             ));
         }
+        eprintln!("[PRE-T0] +{:?} proxy test done", t_pre.elapsed());
+
 
         // Auto-scan local library directories if configured
+        // 只从缓存加载（~4ms），不启动后台扫描——冷磁盘上 WalkDir 会饿死主线程
+        app.local_library.library.load_from_cache();
+        eprintln!("[PRE-T0] +{:?} load_from_cache done", t_pre.elapsed());
+
+        app.home_sidebar.local_dirs = app.config.local_library_dirs.clone();
         for dir in &app.config.local_library_dirs {
             let p = std::path::PathBuf::from(dir);
             if p.is_dir() {
-                let _ = app.local_library.library.scan_directory(&p);
-                app.local_library.library_dir = Some(p);
+                app.local_library.library_dir = Some(p.clone());
+                break;
             }
         }
-        app.home_sidebar.local_dirs = app.config.local_library_dirs.clone();
         let flags = app.local_sort_flags();
         app.local_library.rebuild_visible(&flags);
         app.rebuild_local_copy_index();
         app.load_downloaded_songs();
-        for dir in &app.home_sidebar.local_dirs {
-            let p = std::path::Path::new(dir);
-            if p.is_dir() {
-                let count = app.count_songs_in_dir(p);
-                app.home_sidebar.local_dir_counts.insert(dir.clone(), count);
-            }
-        }
-        eprintln!(
-            "[START-DEBUG] +{:?} after local library scan/count",
-            t_app.elapsed()
-        );
+        eprintln!("[PRE-T0] +{:?} pre-t0 total", t_pre.elapsed());
+
 
         if let Some(cookie) = saved_cookie {
             let t0 = std::time::Instant::now();
@@ -4681,6 +4716,7 @@ cover_cache_dir,
         }
         self.tick_recognize_lyrics();
         self.tick_local_track_match();
+        self.tick_local_scan();
         self.tick_track_comments().await;
         self.tick_track_detail_info();
         self.tick_liked_song_refresh().await;
@@ -9167,7 +9203,10 @@ Err(err) => {
     /// Reads the id directly from the file metadata each call so it never goes
     /// stale vs. the in-memory `online_song_id` cache.
     pub fn local_track_matched_song_id(&self, track: &crate::local_library::LocalTrack) -> Option<String> {
-        crate::data::metadata::read_song_id(&track.file_path)
+        if track.song_id.is_empty() || track.song_id.starts_with("local_") {
+            return None;
+        }
+        Some(track.song_id.clone())
     }
 
     /// Per-track (liked, cloud, downloaded) flags aligned with a playlist track
@@ -9306,6 +9345,47 @@ Err(err) => {
             0,
             total
         ));
+    }
+
+    /// 检查后台本地库扫描是否完成，完成则更新 tracks / counts / index
+    fn tick_local_scan(&mut self) {
+        let Some(rx) = self.local_scan_rx.as_mut() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(tracks) => {
+                self.local_scan_rx = None;
+                self.local_library.library.tracks = tracks;
+                // 重算每目录歌曲数
+                self.home_sidebar.local_dir_counts.clear();
+                for dir in &self.home_sidebar.local_dirs {
+                    let p = std::path::Path::new(dir);
+                    if p.is_dir() {
+                        let count = self
+                            .local_library
+                            .library
+                            .tracks
+                            .iter()
+                            .filter(|t| t.file_path.starts_with(p))
+                            .count();
+                        self.home_sidebar.local_dir_counts.insert(dir.clone(), count);
+                    }
+                }
+                // 重建 visible / copy index
+                let flags = self.local_sort_flags();
+                self.local_library.rebuild_visible(&flags);
+                self.rebuild_local_copy_index();
+                eprintln!(
+                    "[START-DEBUG] local scan complete: {} tracks",
+                    self.local_library.library.tracks.len()
+                );
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.local_scan_rx = None;
+                eprintln!("[START-DEBUG] local scan failed");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
     }
 
     fn tick_local_track_match(&mut self) {

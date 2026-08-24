@@ -45,7 +45,7 @@ fn get_added(path: &Path) -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CacheEntry {
+pub(crate) struct CacheEntry {
     path: String,
     mtime: u64,
     title: String,
@@ -91,7 +91,7 @@ fn load_cache() -> Option<HashMap<String, CacheEntry>> {
     Some(file.entries.into_iter().map(|e| (e.path.clone(), e)).collect())
 }
 
-fn save_cache(entries: &[CacheEntry]) -> Result<()> {
+pub(crate) fn save_cache(entries: &[CacheEntry]) -> Result<()> {
     #[derive(Serialize, Deserialize)]
     struct CacheFile {
         version: u32,
@@ -453,6 +453,105 @@ impl LocalLibrary {
 
     pub fn is_empty(&self) -> bool {
         self.tracks.is_empty()
+    }
+
+    /// 仅从缓存文件加载 tracks（无 WalkDir / stat），用于冷启动快速显示
+    pub fn load_from_cache(&mut self) {
+        let Some(cache_map) = load_cache() else {
+            return;
+        };
+        for entry in cache_map.values() {
+            let path = PathBuf::from(&entry.path);
+            let song_id = resolve_song_id(&path, entry.musicbrainz_track_id.as_deref());
+            self.tracks.push(LocalTrack {
+                song_id,
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                album: entry.album.clone(),
+                duration_ms: entry.duration_millis as i64,
+                file_path: path,
+                lrc_path: None, // 冷启动跳过 stat()，后台扫描补全
+                mtime: entry.mtime,
+                added: 0,
+                bitrate_kbps: entry.bitrate_kbps,
+                sample_rate: entry.sample_rate,
+                bit_depth: entry.bit_depth,
+                musicbrainz_track_id: entry.musicbrainz_track_id.clone(),
+            });
+        }
+    }
+
+    /// 后台扫描目录，返回新 tracks（不修改 self）
+    pub fn scan_directory_background(dir: &Path) -> (Vec<LocalTrack>, HashMap<String, CacheEntry>) {
+        let items: Vec<_> = WalkDir::new(dir)
+            .follow_links(true)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file() && is_supported(e.path()))
+            .map(|e| {
+                let path = e.path().to_path_buf();
+                let mtime = get_mtime(&path).unwrap_or(0);
+                let added = get_added(&path);
+                (path, mtime, added)
+            })
+            .collect();
+
+        let cache_map = load_cache().unwrap_or_default();
+
+        let new_tracks: Vec<Option<LocalTrack>> = items
+            .par_iter()
+            .map(|(path, mtime, added)| {
+                let path_str = path.to_string_lossy();
+                if let Some(entry) = cache_map.get(path_str.as_ref()) {
+                    if entry.mtime == *mtime {
+                        let song_id = resolve_song_id(path, entry.musicbrainz_track_id.as_deref());
+                        let lrc_path = find_lrc_path(path);
+                        return Some(LocalTrack {
+                            song_id,
+                            title: entry.title.clone(),
+                            artist: entry.artist.clone(),
+                            album: entry.album.clone(),
+                            duration_ms: entry.duration_millis as i64,
+                            file_path: path.to_path_buf(),
+                            lrc_path,
+                            mtime: *mtime,
+                            added: *added,
+                            bitrate_kbps: entry.bitrate_kbps,
+                            sample_rate: entry.sample_rate,
+                            bit_depth: entry.bit_depth,
+                            musicbrainz_track_id: entry.musicbrainz_track_id.clone(),
+                        });
+                    }
+                }
+                read_local_track(path, *mtime, *added)
+            })
+            .collect();
+
+        let tracks: Vec<LocalTrack> = new_tracks.into_iter().flatten().collect();
+
+        // 构建更新后的缓存
+        let mut all_entries: HashMap<String, CacheEntry> = cache_map;
+        for t in &tracks {
+            let mtime = get_mtime(&t.file_path).unwrap_or(0);
+            let path_str = t.file_path.to_string_lossy().to_string();
+            all_entries.insert(
+                path_str.clone(),
+                CacheEntry {
+                    path: path_str,
+                    mtime,
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: t.album.clone(),
+                    duration_millis: t.duration_ms.max(0) as u64,
+                    bitrate_kbps: t.bitrate_kbps,
+                    sample_rate: t.sample_rate,
+                    bit_depth: t.bit_depth,
+                    musicbrainz_track_id: t.musicbrainz_track_id.clone(),
+                },
+            );
+        }
+
+        (tracks, all_entries)
     }
 
     pub fn clear(&mut self) {
