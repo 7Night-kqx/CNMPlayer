@@ -13,11 +13,7 @@ pub fn draw_cloud_upload_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let mask_style = if app.config.transparent_background {
-        Style::default()
-    } else {
-        Style::default().bg(app.theme.color_base())
-    };
+    let mask_style = crate::ui::dim_mask_style(app);
     frame.render_widget(Block::default().style(mask_style), area);
 
     let max_width = (area.width * 7 / 10).clamp(40, 80).min(area.width);

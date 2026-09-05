@@ -4,8 +4,30 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
+
+static DRAW_FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bump_draw_frame() {
+    DRAW_FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn draw_frame_index() -> u64 {
+    DRAW_FRAME.load(Ordering::Relaxed)
+}
+
+static COVER_FORCE_RETX: AtomicU64 = AtomicU64::new(0);
+static LAST_OVERLAY_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn cover_force_retx_index() -> u64 {
+    COVER_FORCE_RETX.load(Ordering::Relaxed)
+}
+
+pub(crate) fn bump_cover_force_retx() {
+    COVER_FORCE_RETX.fetch_add(1, Ordering::Relaxed);
+}
 
 pub mod author;
 pub mod borders;
@@ -52,39 +74,61 @@ pub fn draw_settings(frame: &mut Frame, app: &mut App) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    bump_draw_frame();
     frame.render_widget(Clear, frame.area());
 
+    let save_phase_key = if !app.save_metadata_active {
+        0
+    } else {
+        match app.save_metadata_phase {
+            crate::app::SaveMetadataPhase::SourceSelect => 1,
+            crate::app::SaveMetadataPhase::Fetching => 2,
+            crate::app::SaveMetadataPhase::SaveConfirm => 3,
+            crate::app::SaveMetadataPhase::MatchFailed => 4,
+        }
+    };
+    let host_overlay_sig = (
+        app.cloud_match.active,
+        save_phase_key,
+        app.track_detail.is_some(),
+        app.download_confirm.is_some(),
+        app.queue_panel.is_visible(),
+        app.cloud_upload_panel.is_visible(),
+        app.toast.is_some(),
+        app.overlay.is_some(),
+        app.fullscreen_state
+            .as_ref()
+            .map_or(false, |fs| {
+                fs.overlay != crate::app::state::Overlay::None
+            }),
+        app.recognition.active(),
+    );
+
+    {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        host_overlay_sig.hash(&mut h);
+        (
+            app.home.delete_confirm.is_some(),
+            app.home.collect_confirm.is_some(),
+            app.home_sidebar.pin_confirm.is_some(),
+            app.home_sidebar.local_delete_confirm.is_some(),
+            app.home_sidebar.collected_unsubscribe_confirm.is_some(),
+        )
+            .hash(&mut h);
+        let force_sig = h.finish();
+        let prev = LAST_OVERLAY_SIG.swap(force_sig, Ordering::Relaxed);
+        if prev != u64::MAX && prev != force_sig {
+            COVER_FORCE_RETX.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     if app.page == Page::FullscreenPlayback {
-        let save_phase_key = if !app.save_metadata_active {
-            0
-        } else {
-            match app.save_metadata_phase {
-                crate::app::SaveMetadataPhase::SourceSelect => 1,
-                crate::app::SaveMetadataPhase::Fetching => 2,
-                crate::app::SaveMetadataPhase::SaveConfirm => 3,
-                crate::app::SaveMetadataPhase::MatchFailed => 4,
-            }
-        };
-        let sig = (
-            app.cloud_match.active,
-            save_phase_key,
-            app.track_detail.is_some(),
-            app.download_confirm.is_some(),
-            app.queue_panel.is_visible(),
-            app.cloud_upload_panel.is_visible(),
-            app.toast.is_some(),
-            app.overlay.is_some(),
-            app.fullscreen_state
-                .as_ref()
-                .map_or(false, |fs| {
-                    fs.overlay != crate::app::state::Overlay::None
-                }),
-            app.recognition.active(),
-        );
         if let Some(fs) = app.fullscreen_state.as_mut() {
-            if fs.last_host_overlay_sig != Some(sig) {
+            if fs.last_host_overlay_sig != Some(host_overlay_sig) {
                 fs.kitty_protocol_cache = None;
-                fs.last_host_overlay_sig = Some(sig);
+                fs.last_host_overlay_sig = Some(host_overlay_sig);
             }
         }
     }
@@ -376,6 +420,19 @@ pub fn draw_download_confirm_dialog(frame: &mut Frame, app: &mut App) {
         Line::styled(hint, Style::default().fg(app.theme.color_subtext())),
     ];
     frame.render_widget(Paragraph::new(lines.to_vec()).style(dialog_style), inner);
+}
+
+/// 全屏弹窗遮罩样式。halfblocks 下图片=文本单元格，遮罩会把它涂成黑块
+/// （halfblocks 无独立图形层、无法压暗图片），故与 transparent_background 一样跳过。
+pub(crate) fn dim_mask_style(app: &App) -> Style {
+    if app.config.transparent_background
+        || app.graphics_picker.protocol_type()
+            == ratatui_image::picker::ProtocolType::Halfblocks
+    {
+        Style::default()
+    } else {
+        Style::default().bg(app.theme.color_base())
+    }
 }
 
 pub fn format_file_size(bytes: u64) -> String {

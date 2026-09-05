@@ -485,8 +485,8 @@ fn draw_cover_art(
                 }
             }
             if let Some((_, ref protocol)) = fs.kitty_protocol_cache {
-                let halfblocks = picker.protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks;
-                let widget = if halfblocks {
+                let use_crop = matches!(picker.protocol_type(), ratatui_image::picker::ProtocolType::Halfblocks | ratatui_image::picker::ProtocolType::Sixel);
+                let widget = if use_crop {
                     StatefulImage::<ratatui_image::protocol::StatefulProtocol>::default()
                         .resize(Resize::Crop(None))
                 } else {

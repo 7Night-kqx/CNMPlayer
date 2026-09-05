@@ -212,12 +212,12 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
         }
 
         let animating = app.main_should_continuous_redraw();
-        let target_fps = if animating {
-            app.main_active_fps()
+        let frame_dt = if animating {
+            let fps = app.main_active_fps();
+            Duration::from_millis((1000_u64 / u64::from(fps.max(1))).max(8))
         } else {
-            app.main_idle_fps()
+            Duration::from_secs(1)
         };
-        let frame_dt = Duration::from_millis((1000_u64 / u64::from(target_fps.max(1))).max(8));
 
         if needs_redraw || last_draw_at.elapsed() >= frame_dt {
             terminal.draw(|frame| {

@@ -34,7 +34,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Paragraph};
 use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::protocol::{StatefulProtocol, StatefulProtocolType};
 use reqwest::{Client, header};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -537,6 +537,40 @@ fn malloc_trim_now() {
 #[cfg(not(target_os = "linux"))]
 fn malloc_trim_now() {}
 
+fn build_graphics_picker(protocol: GraphicsProtocol) -> Picker {
+    let Some(configured) = protocol.to_ratatui_protocol() else {
+        return Picker::halfblocks();
+    };
+
+    match Picker::from_query_stdio() {
+        Ok(queried) if queried.protocol_type() == configured => queried,
+        Ok(queried) => {
+            let mut queried = queried;
+            queried.set_protocol_type(configured);
+            queried
+        }
+        Err(_) => {
+            let mut p = Picker::halfblocks();
+            p.set_protocol_type(configured);
+            p
+        }
+    }
+}
+
+/// identity of a music.126.net cover URL: path after last '/', minus any query.
+/// NetEase CDN rotation (p3/p4 host swap) must not invalidate cover reuse/cache.
+pub(crate) fn cover_url_basename(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or(url).split('?').next().unwrap_or("")
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 #[derive(Clone, Default)]
 pub struct CoverFetchState {
     pub url: Option<String>,
@@ -544,7 +578,12 @@ pub struct CoverFetchState {
     ascii: Option<AsciiFuture>,
     size: Size,
     protocol: Option<Arc<Mutex<StatefulProtocol>>>,
+    last_render_area: Option<Rect>,
+    last_frame_rendered: u64,
+    last_force_retx: u64,
     pub square_crop: bool,
+    loaded_key: Option<String>,
+    rebuild_pending: bool,
 }
 
 struct CoverImageCache {
@@ -608,13 +647,20 @@ fn center_crop_square(img: image::DynamicImage) -> image::DynamicImage {
 
 impl CoverFetchState {
     pub fn load(&mut self, api: ApiState, url: String) {
+        let key = cover_url_basename(&url).to_string();
+        if self.loaded_key.as_deref() == Some(key.as_str())
+            && peek_shared_future(&self.image).is_some()
+        {
+            return;
+        }
+        self.loaded_key = Some(key);
+        self.rebuild_pending = true;
         if let Some(cached) = get_cached_cover(&url) {
             let fut = futures::future::ready(Some(CoverImage::from_arc(cached)));
             let fut = Box::pin(fut);
             self.image = Some(shot_and_share(fut));
             self.url = Some(url);
             self.size = Size::ZERO;
-            self.protocol = None;
             return;
         }
 
@@ -635,10 +681,17 @@ impl CoverFetchState {
         self.image = Some(shot_and_share(fut));
         self.url = Some(url);
         self.size = Size::ZERO;
-        self.protocol = None;
     }
 
     pub fn load_bytes(&mut self, bytes: Arc<Vec<u8>>) {
+        let key = format!("bytes:{}", hash_bytes(&bytes));
+        if self.loaded_key.as_deref() == Some(key.as_str())
+            && peek_shared_future(&self.image).is_some()
+        {
+            return;
+        }
+        self.loaded_key = Some(key);
+        self.rebuild_pending = true;
         let square_crop = self.square_crop;
         let fut = async move {
             let image = image::load_from_memory(&bytes).ok();
@@ -656,7 +709,6 @@ impl CoverFetchState {
         let fut = Box::pin(fut);
         self.image = Some(shot_and_share(fut));
         self.size = Size::ZERO;
-        self.protocol = None;
     }
 
     pub fn render(
@@ -688,21 +740,59 @@ impl CoverFetchState {
             };
             frame.render_widget(Paragraph::new(ascii).style(text_style), area);
         } else {
-            let Some(img) = peek_shared_future(&self.image) else {
-                return;
-            };
-            if self.protocol.is_none() || (!skip_resize && self.size != area.as_size()) {
-                let (font_w, font_h) = picker.font_size();
-                let target_w = ((area.width as u32) * (font_w as u32)).max(1);
-                let target_h = ((area.height as u32) * (font_h as u32)).max(1);
-                let img = img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle);
-                self.protocol = Some(Arc::new(Mutex::new(picker.new_resize_protocol(img))));
-                self.size = area.as_size();
+            let mut rebuilt = false;
+            match peek_shared_future(&self.image) {
+                Some(img) => {
+                    if self.rebuild_pending
+                        || self.protocol.is_none()
+                        || (!skip_resize && self.size != area.as_size())
+                    {
+                        let (font_w, font_h) = picker.font_size();
+                        let target_w = ((area.width as u32) * (font_w as u32)).max(1);
+                        let target_h = ((area.height as u32) * (font_h as u32)).max(1);
+                        let img = img.resize_exact(
+                            target_w,
+                            target_h,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        self.protocol = Some(Arc::new(Mutex::new(picker.new_resize_protocol(img))));
+                        self.size = area.as_size();
+                        self.rebuild_pending = false;
+                        rebuilt = true;
+                    }
+                }
+                None => {
+                    if self.protocol.is_none() {
+                        return;
+                    }
+                }
             }
             if let Some(proto) = &self.protocol {
                 let mut proto = proto.lock().unwrap();
-                let widget = StatefulImage::<StatefulProtocol>::default();
-                frame.render_stateful_widget(widget, area, &mut proto);
+                let frame_idx = crate::ui::draw_frame_index();
+                let was_visible_last = self.last_frame_rendered.saturating_add(1) == frame_idx;
+                self.last_frame_rendered = frame_idx;
+                let force_idx = crate::ui::cover_force_retx_index();
+                let force_changed = self.last_force_retx != force_idx;
+                self.last_force_retx = force_idx;
+                let transmit = rebuilt
+                    || !was_visible_last
+                    || force_changed
+                    || self.last_render_area != Some(area);
+                if !transmit && matches!(proto.protocol_type(), StatefulProtocolType::Sixel(_)) {
+                    let buf = frame.buffer_mut();
+                    for y in area.top()..area.bottom() {
+                        for x in area.left()..area.right() {
+                            if let Some(cell) = buf.cell_mut((x, y)) {
+                                cell.set_skip(true);
+                            }
+                        }
+                    }
+                } else {
+                    let widget = StatefulImage::<StatefulProtocol>::default();
+                    frame.render_stateful_widget(widget, area, &mut proto);
+                    self.last_render_area = Some(area);
+                }
             }
         }
     }
@@ -4577,49 +4667,7 @@ cover_cache_dir,
         }
         eprintln!("[PRE-T0] +{:?} override migration done", t_pre.elapsed());
 
-
-        if app.config.graphics_protocol == GraphicsProtocol::Kitty {
-            if let Ok(queried) = Picker::from_query_stdio() {
-                if app.config.graphics_protocol.to_ratatui_protocol()
-                    == Some(queried.protocol_type())
-                {
-                    app.graphics_picker = queried;
-                } else {
-                    app.graphics_picker.set_protocol_type(
-                        app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                    );
-                }
-            } else {
-                app.graphics_picker.set_protocol_type(
-                    app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                );
-            }
-        } else if let Some(protocol) = app.config.graphics_protocol.to_ratatui_protocol() {
-            app.graphics_picker.set_protocol_type(protocol);
-        }
-        eprintln!("[PRE-T0] +{:?} kitty picker #1 done", t_pre.elapsed());
-
-        if app.config.graphics_protocol == GraphicsProtocol::Kitty {
-            if let Ok(queried) = Picker::from_query_stdio() {
-                if app.config.graphics_protocol.to_ratatui_protocol()
-                    == Some(queried.protocol_type())
-                {
-                    app.graphics_picker = queried;
-                } else {
-                    app.graphics_picker.set_protocol_type(
-                        app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                    );
-                }
-            } else {
-                app.graphics_picker.set_protocol_type(
-                    app.config.graphics_protocol.to_ratatui_protocol().unwrap(),
-                );
-            }
-        } else if let Some(protocol) = app.config.graphics_protocol.to_ratatui_protocol() {
-            app.graphics_picker.set_protocol_type(protocol);
-        }
-        eprintln!("[PRE-T0] +{:?} kitty picker #2 done", t_pre.elapsed());
-
+        app.graphics_picker = build_graphics_picker(app.config.graphics_protocol);
 
         app.ensure_main_cava();
         eprintln!("[PRE-T0] +{:?} ensure_main_cava done", t_pre.elapsed());
@@ -10641,6 +10689,7 @@ async fn match_local_track_online_by_id(
                     let next_protocol = self.config.graphics_protocol.cycle(delta);
                     if next_protocol != self.config.graphics_protocol {
                         self.config.graphics_protocol = next_protocol;
+                        self.graphics_picker = build_graphics_picker(self.config.graphics_protocol);
                         let _ = self.config.save();
                     }
                 }
@@ -12864,6 +12913,7 @@ async fn match_local_track_online_by_id(
             self.player_bar_cover.size = Size::ZERO;
             self.queue_panel_cover.protocol = None;
             self.queue_panel_cover.size = Size::ZERO;
+            crate::ui::bump_cover_force_retx();
         }
         self.fullscreen_transition = None;
     }
@@ -13998,6 +14048,7 @@ let flags = self.playlist_sort_flags(&self.playlist.all_tracks);
 
         if self.config.graphics_protocol != new_config.graphics_protocol {
             self.config.graphics_protocol = new_config.graphics_protocol;
+            self.graphics_picker = build_graphics_picker(self.config.graphics_protocol);
             changed = true;
         }
 

@@ -113,6 +113,12 @@ impl Default for Theme {
 }
 
 pub fn detect_color_capability() -> ColorCapability {
+    // Windows Terminal always supports TrueColor, even when running WSL.
+    // It exposes a WT_SESSION env var but doesn't set COLORTERM in WSL.
+    if std::env::var("WT_SESSION").is_ok() {
+        return ColorCapability::TrueColor;
+    }
+
     let colorterm = std::env::var("COLORTERM")
         .unwrap_or_default()
         .to_lowercase();
